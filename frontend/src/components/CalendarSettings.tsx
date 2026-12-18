@@ -7,8 +7,8 @@ import { Switch } from './ui/switch';
 import {
   calendarService,
   type CalendarInfo,
+  type CalendarPermission,
   type CalendarPreferences,
-  type CalendarStatus,
 } from '@/services/calendarService';
 
 const LEAD_OPTIONS = Array.from({ length: 11 }, (_, minutes) => minutes);
@@ -30,14 +30,12 @@ async function writeName(value: string) {
   }
 }
 
-/** A disconnected status may still carry the old email: never show it. */
-const normalize = ({ connected, email }: CalendarStatus): CalendarStatus =>
-  ({ connected, email: connected ? email : null });
+const SYSTEM_SETTINGS_HINT =
+  'Para activarlo, abre Ajustes del Sistema › Privacidad y seguridad › Calendarios y activa Meetily.';
 
 export function CalendarSettings() {
-  const [status, setStatus] = useState<CalendarStatus | null>(null);
-  const [connecting, setConnecting] = useState(false);
-  const [disconnecting, setDisconnecting] = useState(false);
+  const [permission, setPermission] = useState<CalendarPermission | null>(null);
+  const [requesting, setRequesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [calendars, setCalendars] = useState<CalendarInfo[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
@@ -49,25 +47,20 @@ export function CalendarSettings() {
   /** The calendar list a stale selection was already reset for. */
   const resetFor = useRef<CalendarInfo[] | null>(null);
   const mounted = useRef(true);
-  /** Bumped by every status change, so an older answer cannot undo it. */
-  const statusVersion = useRef(0);
   const settingsRef = useRef<CalendarPreferences | null>(null);
 
-  const applyStatus = useCallback((next: CalendarStatus) => {
-    statusVersion.current++;
-    setStatus(normalize(next));
-  }, []);
-
   const refreshStatus = useCallback(async () => {
-    const version = statusVersion.current;
-    let next: CalendarStatus = { connected: false, email: null };
+    setError(null);
     try {
-      next = await calendarService.status();
+      const next = await calendarService.status();
+      if (mounted.current) setPermission(next.permission);
     } catch {
-      setError('No se pudo consultar la conexión con Google.');
+      if (mounted.current) {
+        setPermission('unavailable');
+        setError('No se pudo consultar el acceso al Calendario.');
+      }
     }
-    if (mounted.current && version === statusVersion.current) applyStatus(next);
-  }, [applyStatus]);
+  }, []);
 
   const loadName = useCallback(async () => {
     try {
@@ -94,30 +87,9 @@ export function CalendarSettings() {
     if (unsavedName.current !== null) writeName(unsavedName.current.trim());
   }, []);
 
-  const followConnect = useCallback(async (attempt: Promise<CalendarStatus>) => {
-    setConnecting(true);
-    setError(null);
-    try {
-      const next = await attempt;
-      if (!mounted.current) return;
-      applyStatus(next);
-      // Connecting fills an empty name with the Google account's.
-      await loadName();
-    } catch (failure) {
-      if (mounted.current) setError(String(failure));
-    } finally {
-      if (mounted.current) setConnecting(false);
-    }
-  }, [applyStatus, loadName]);
-
   useEffect(() => {
     mounted.current = true;
-    const unlisten = calendarService.onStatusChanged(next => {
-      if (mounted.current) applyStatus(next);
-    });
-    const pending = calendarService.pendingConnect();
-    if (pending) followConnect(pending);
-    unlisten.then(refreshStatus, refreshStatus);
+    refreshStatus();
     loadName();
     calendarService.getSettings().then(
       loaded => {
@@ -126,25 +98,35 @@ export function CalendarSettings() {
       },
       () => setError('No se pudieron cargar las preferencias del calendario.'),
     );
-    return () => {
-      mounted.current = false;
-      unlisten.then(stop => stop(), () => {});
-    };
-  }, [applyStatus, followConnect, loadName, refreshStatus]);
+    return () => { mounted.current = false; };
+  }, [loadName, refreshStatus]);
 
-  const connected = status?.connected ?? false;
+  const granted = permission === 'granted';
 
   useEffect(() => {
     setCalendars(null);
     setListError(null);
-    if (!connected) return;
+    if (!granted) return;
     let current = true;
     calendarService.listCalendars().then(
       list => { if (current) setCalendars(list); },
       failure => { if (current) setListError(String(failure)); },
     );
     return () => { current = false; };
-  }, [connected, status?.email, listAttempt]);
+  }, [granted, listAttempt]);
+
+  const requestAccess = async () => {
+    setRequesting(true);
+    setError(null);
+    try {
+      const next = await calendarService.requestAccess();
+      if (mounted.current) setPermission(next.permission);
+    } catch (failure) {
+      if (mounted.current) setError(String(failure));
+    } finally {
+      if (mounted.current) setRequesting(false);
+    }
+  };
 
   const update = useCallback(async (changes: Partial<CalendarPreferences>) => {
     const previous = settingsRef.current;
@@ -163,8 +145,8 @@ export function CalendarSettings() {
     }
   }, []);
 
-  // A selection from another account or of removed calendars would be watched
-  // while nothing shows as checked: fall back to the primary.
+  // A selection of removed calendars (or saved by an older version) would
+  // watch every calendar while nothing shows as checked: clear it.
   useEffect(() => {
     const ids = settings?.calendar_ids;
     // Once per list: a failed save restores the selection and would loop.
@@ -175,72 +157,59 @@ export function CalendarSettings() {
     }
   }, [calendars, settings, update]);
 
-  const primaryId = calendars?.find(c => c.primary)?.id;
+  /** An empty selection means every calendar. */
   const selected = (() => {
-    const known = settings?.calendar_ids.filter(id => calendars?.some(c => c.id === id)) ?? [];
-    if (known.length) return known;
-    return primaryId ? [primaryId] : [];
+    const all = calendars?.map(c => c.id) ?? [];
+    const known = settings?.calendar_ids.filter(id => all.includes(id)) ?? [];
+    return known.length ? known : all;
   })();
 
   const toggleCalendar = (id: string) => {
     const next = selected.includes(id) ? selected.filter(other => other !== id) : [...selected, id];
-    update({ calendar_ids: next });
-  };
-
-  const disconnect = async () => {
-    setDisconnecting(true);
-    setError(null);
-    try {
-      await calendarService.disconnect();
-      applyStatus({ connected: false, email: null });
-    } catch (failure) {
-      setError(String(failure));
-      await refreshStatus();
-    } finally {
-      if (mounted.current) setDisconnecting(false);
-    }
+    if (!next.length) return;
+    update({ calendar_ids: next.length === calendars?.length ? [] : next });
   };
 
   return (
     <div className="space-y-6">
       <div className={CARD}>
-        <h3 className="text-lg font-semibold text-gray-900 mb-2">Google Calendar</h3>
+        <h3 className="text-lg font-semibold text-gray-900 mb-2">Calendario</h3>
         <p className="text-sm text-gray-600 mb-4">
-          Recibe un aviso antes de cada reunión para empezar a grabar.
+          Recibe un aviso antes de cada reunión para empezar a grabar. Meetily lee los calendarios de
+          la app Calendario de tu Mac, incluidas las cuentas de Google que tengas añadidas en ella.
         </p>
-        {status === null ? (
+        {permission === null ? (
           <p className="text-sm text-gray-600">Cargando…</p>
-        ) : (
-          <div className="flex flex-wrap items-center gap-3">
-            {status.connected && (
-              <span className="text-sm text-gray-900">
-                Conectado{status.email ? ` como ${status.email}` : ''}
-              </span>
-            )}
-            {(!status.connected || connecting) && (
-              <button
-                className={`${BUTTON} bg-blue-600 text-white hover:bg-blue-700`}
-                disabled={connecting || disconnecting}
-                onClick={() => followConnect(calendarService.connect())}
-              >
-                Conectar Google
-              </button>
-            )}
-            {(status.connected || connecting) && (
-              <button
-                className={`${BUTTON} border border-gray-300 hover:bg-gray-100`}
-                disabled={connecting || disconnecting}
-                onClick={disconnect}
-              >
-                Desconectar
-              </button>
-            )}
+        ) : permission === 'granted' ? (
+          <p className="text-sm text-gray-900">Acceso al Calendario permitido.</p>
+        ) : permission === 'not_determined' ? (
+          <button
+            className={`${BUTTON} bg-blue-600 text-white hover:bg-blue-700`}
+            disabled={requesting}
+            onClick={requestAccess}
+          >
+            Permitir acceso al Calendario
+          </button>
+        ) : permission === 'denied' ? (
+          <div className="space-y-3">
+            <p className="text-sm text-gray-900">
+              Meetily no tiene acceso a tus calendarios. {SYSTEM_SETTINGS_HINT}
+            </p>
+            <button
+              className={`${BUTTON} border border-gray-300 hover:bg-gray-100`}
+              onClick={refreshStatus}
+            >
+              Comprobar de nuevo
+            </button>
           </div>
+        ) : (
+          <p className="text-sm text-gray-600">
+            El Calendario de macOS no está disponible en esta versión de Meetily.
+          </p>
         )}
-        {connecting && (
+        {requesting && (
           <p role="status" className="mt-3 text-sm text-gray-600">
-            Esperando a que termines de iniciar sesión en el navegador. Si cerraste la pestaña,
-            podrás reintentar en unos 5 minutos.
+            Responde al aviso de macOS para continuar.
           </p>
         )}
         {error && <p role="alert" className="mt-3 text-sm text-red-600">{error}</p>}
@@ -269,7 +238,7 @@ export function CalendarSettings() {
         />
       </div>
 
-      {connected && settings && (
+      {granted && settings && (
         <>
           <div className={`${CARD} space-y-4`}>
             <div className="flex items-center justify-between">
@@ -307,7 +276,7 @@ export function CalendarSettings() {
           <div className={CARD}>
             <h3 className="text-lg font-semibold text-gray-900 mb-2">Calendarios</h3>
             <p className="text-sm text-gray-600 mb-4">
-              Si no eliges ninguno, se usa el calendario principal.
+              Elige de qué calendarios quieres recibir avisos.
             </p>
             {listError ? (
               <div className="flex flex-wrap items-center gap-3">
@@ -327,13 +296,14 @@ export function CalendarSettings() {
                   <label key={calendar.id} className="flex items-center gap-2 text-sm text-gray-900">
                     <input
                       type="checkbox"
-                      aria-label={calendar.name}
+                      aria-label={calendar.title}
                       checked={selected.includes(calendar.id)}
-                      // Unchecking the primary alone would leave it watched anyway.
-                      disabled={selected.length === 1 && selected[0] === calendar.id && calendar.primary}
+                      // At least one calendar stays watched.
+                      disabled={selected.length === 1 && selected[0] === calendar.id}
                       onChange={() => toggleCalendar(calendar.id)}
                     />
-                    {calendar.name}
+                    {calendar.title}
+                    {calendar.source && <span className="text-gray-500">· {calendar.source}</span>}
                   </label>
                 ))}
               </div>

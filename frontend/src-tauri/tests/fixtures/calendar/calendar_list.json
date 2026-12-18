@@ -1,8 +1,0 @@
-{
-  "kind": "calendar#calendarList",
-  "items": [
-    { "id": "persona@example.com", "summary": "persona@example.com", "primary": true, "accessRole": "owner" },
-    { "id": "equipo@group.calendar.example.com", "summary": "Equipo sintético", "summaryOverride": "Mi equipo", "accessRole": "reader" },
-    { "id": "es.holiday#festivos@group.v.calendar.example.com", "summary": "Festivos", "accessRole": "reader" }
-  ]
-}

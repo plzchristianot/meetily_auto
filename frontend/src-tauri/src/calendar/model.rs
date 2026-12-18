@@ -1,4 +1,4 @@
-//! Calendar data shared by the API client and the reminder scheduler.
+//! Calendar data shared by the EventKit reader and the reminder scheduler.
 //!
 //! Titles and attendee emails are private: never log these values.
 
@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CalendarInfo {
     pub id: String,
-    pub name: String,
-    pub primary: bool,
+    pub title: String,
+    /// The account it belongs to, such as "iCloud" or a Google address.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

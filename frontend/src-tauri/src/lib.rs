@@ -631,10 +631,9 @@ pub fn run() {
             // so a click that launches or wakes the app is handled.
             calendar::start_from_event::init(_app.handle());
 
-            // Meeting reminders, if a Google account is connected
-            tauri::async_runtime::spawn(calendar::scheduler::start_if_connected(
-                _app.handle().clone(),
-            ));
+            // Meeting reminders from the macOS calendars. Reads nothing (and
+            // never prompts) until access is granted from Settings.
+            calendar::scheduler::spawn_scheduler(_app.handle().clone());
 
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
@@ -961,10 +960,9 @@ pub fn run() {
             audio::import::start_import_audio_command,
             audio::import::cancel_import_command,
             audio::import::is_import_in_progress_command,
-            // Google Calendar commands
-            calendar::commands::calendar_connect,
-            calendar::commands::calendar_disconnect,
+            // Calendar (macOS EventKit) commands
             calendar::commands::calendar_status,
+            calendar::commands::calendar_request_access,
             calendar::commands::calendar_list_calendars,
             calendar::commands::calendar_get_settings,
             calendar::commands::calendar_set_settings,

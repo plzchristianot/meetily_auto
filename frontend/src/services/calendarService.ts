@@ -1,50 +1,39 @@
 /**
  * Calendar Service
  *
- * Tauri calls for the Google Calendar settings. 1-to-1 wrapper, except that a
- * sign-in in progress is remembered so it outlives the settings section.
+ * Tauri calls for the macOS calendar access and the reminder preferences.
  */
 
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+
+export type CalendarPermission = 'granted' | 'denied' | 'not_determined' | 'unavailable';
 
 export interface CalendarStatus {
-  connected: boolean;
-  email: string | null;
+  permission: CalendarPermission;
 }
 
 export interface CalendarInfo {
   id: string;
-  name: string;
-  primary: boolean;
+  title: string;
+  /** The account it belongs to, such as "iCloud" or a Google address. */
+  source: string;
 }
 
 /** Field names as Rust serializes them. */
 export interface CalendarPreferences {
   enabled: boolean;
-  /** Empty means the primary calendar only. */
+  /** Empty means every calendar. */
   calendar_ids: string[];
   lead_minutes: number;
   only_with_link: boolean;
 }
 
-let pendingConnect: Promise<CalendarStatus> | null = null;
-
 export const calendarService = {
-  /** Resolves once the browser sign-in ends, which can take 5 minutes. */
-  connect(): Promise<CalendarStatus> {
-    pendingConnect ??= invoke<CalendarStatus>('calendar_connect').finally(() => {
-      pendingConnect = null;
-    });
-    return pendingConnect;
-  },
-  pendingConnect: () => pendingConnect,
-  disconnect: () => invoke<void>('calendar_disconnect'),
   status: () => invoke<CalendarStatus>('calendar_status'),
+  /** Shows the system prompt; resolves once the user answers it. */
+  requestAccess: () => invoke<CalendarStatus>('calendar_request_access'),
   listCalendars: () => invoke<CalendarInfo[]>('calendar_list_calendars'),
   getSettings: () => invoke<CalendarPreferences>('calendar_get_settings'),
   setSettings: (settings: CalendarPreferences) =>
     invoke<void>('calendar_set_settings', { settings }),
-  onStatusChanged: (handler: (status: CalendarStatus) => void) =>
-    listen<CalendarStatus>('calendar-status-changed', event => handler(event.payload)),
 };
