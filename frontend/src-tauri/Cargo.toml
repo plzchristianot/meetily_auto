@@ -146,9 +146,6 @@ rubato = "0.15.0"
 ringbuf = "0.4.8"
 tempfile = "3.3.0"
 whatlang = "0.16.4"
-# Unpacking the diarization segmentation model (.tar.bz2 from the sherpa-onnx releases)
-tar = "0.4"
-bzip2 = "0.5"
 
 ffmpeg-sidecar = { git = "https://github.com/nathanbabcock/ffmpeg-sidecar", branch = "main" }
 
@@ -184,10 +181,6 @@ objc2 = { version = "0.6", features = ["exception"] }
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
 block2 = "0.6"
-# Speaker diarization (pyannote segmentation + 3D-Speaker embeddings). Shared libs:
-# sherpa-onnx brings ONNX Runtime 1.28 and Parakeet's `ort` links 1.22 statically;
-# both static copies in one binary crash, so sherpa's runtime stays in its own dylib.
-sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
 dasp = "0.11.0"
 futures-channel = "0.3.31"
 

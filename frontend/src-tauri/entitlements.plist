@@ -10,10 +10,5 @@
     <true/>
     <key>com.apple.security.device.screen-capture</key>
     <true/>
-    <!-- The bundle is signed ad hoc (no Team ID), and the hardened runtime then refuses the
-         sherpa-onnx dylibs in Contents/Frameworks (speaker diarization). Not needed once the
-         app is signed with a Developer ID, since the dylibs are signed with the same identity. -->
-    <key>com.apple.security.cs.disable-library-validation</key>
-    <true/>
 </dict>
 </plist>

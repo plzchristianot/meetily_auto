@@ -11,7 +11,6 @@ import { PreferenceSettings } from '@/components/PreferenceSettings';
 import { SummaryModelSettings } from '@/components/SummaryModelSettings';
 import { BetaSettings } from '@/components/BetaSettings';
 import { CalendarSettings } from '@/components/CalendarSettings';
-import { SpeakerIdentificationSettings } from '@/components/SpeakerIdentificationSettings';
 import { useConfig } from '@/contexts/ConfigContext';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 
@@ -129,7 +128,6 @@ export default function SettingsPage() {
             </TabsContent>
             <TabsContent value="calendar">
               <CalendarSettings />
-              <SpeakerIdentificationSettings />
             </TabsContent>
             <TabsContent value="beta" className="mt-6">
               <BetaSettings />

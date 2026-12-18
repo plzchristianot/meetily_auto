@@ -971,9 +971,6 @@ pub fn run() {
             calendar::commands::calendar_test_reminder,
             calendar::start_from_event::calendar_take_pending_start,
             calendar::start_from_event::calendar_cancel_pending_start,
-            audio::diarization::diarize_meeting,
-            audio::diarization::diarization_models_status,
-            audio::diarization::download_diarization_models,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

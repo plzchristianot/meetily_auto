@@ -17,13 +17,6 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Cocoa");
         println!("cargo:rustc-link-lib=framework=Foundation");
 
-        // sherpa-onnx (diarization) is linked as dylibs that its build script copies
-        // beside the executable: target/<profile>/ for the app and for tests in deps/,
-        // Contents/Frameworks in the bundle (tauri.macos.conf.json).
-        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/..");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
-
         // Let the enhanced_macos crate handle its own Swift compilation
         // The swift-rs crate build will be handled in the enhanced_macos crate's build.rs
     }

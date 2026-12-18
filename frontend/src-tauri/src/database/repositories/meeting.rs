@@ -7,14 +7,6 @@ use log::{error, info};
 
 pub struct MeetingsRepository;
 
-/// The system-only track of a meeting folder. None unless the folder is a non-empty
-/// absolute path, so an empty or relative value never resolves against the working
-/// directory (where a delete could hit an unrelated file).
-pub fn system_track_path(folder: Option<&str>) -> Option<std::path::PathBuf> {
-    let folder = std::path::Path::new(folder?);
-    folder.is_absolute().then(|| folder.join(SYSTEM_TRACK_FILE))
-}
-
 impl MeetingsRepository {
     pub async fn get_meetings(pool: &SqlitePool) -> Result<Vec<MeetingModel>, sqlx::Error> {
         let meetings =
@@ -45,7 +37,8 @@ impl MeetingsRepository {
                 if success {
                     transaction.commit().await?;
                     // The voices of the other participants go with the meeting.
-                    if let Some(track) = system_track_path(folder.flatten().as_deref()) {
+                    if let Some(folder) = folder.flatten() {
+                        let track = std::path::Path::new(&folder).join(SYSTEM_TRACK_FILE);
                         match std::fs::remove_file(track) {
                             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                                 error!("Failed to delete the system audio track: {}", e.kind())
@@ -301,20 +294,6 @@ async fn delete_meeting_with_transaction(
 #[cfg(test)]
 mod delete_tests {
     use super::*;
-
-    #[test]
-    fn system_track_needs_an_absolute_folder() {
-        assert_eq!(system_track_path(None), None);
-        assert_eq!(system_track_path(Some("")), None);
-        assert_eq!(system_track_path(Some("   ")), None);
-        assert_eq!(system_track_path(Some(".")), None);
-        assert_eq!(system_track_path(Some("meetings/m1")), None);
-        let folder = std::env::temp_dir().join("m1");
-        assert_eq!(
-            system_track_path(folder.to_str()),
-            Some(folder.join("system_16k.wav"))
-        );
-    }
 
     #[tokio::test]
     async fn deleting_a_meeting_removes_its_system_track() {
