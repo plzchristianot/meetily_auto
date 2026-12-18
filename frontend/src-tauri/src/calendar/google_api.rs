@@ -49,9 +49,15 @@ pub fn extract_meeting_url(event: &Value) -> Option<String> {
     }
     ["location", "description"].iter().find_map(|field| {
         let found = TEXT_LINK.find(event[*field].as_str()?)?.as_str();
-        // Descriptions are HTML and links often end a sentence.
+        // Descriptions are HTML: an entity after the link is not part of it,
+        // and links often end a sentence.
+        let end = ["&nbsp;", "&lt;", "&gt;", "&quot;"]
+            .iter()
+            .filter_map(|entity| found.find(entity))
+            .min()
+            .unwrap_or(found.len());
         Some(
-            found
+            found[..end]
                 .trim_end_matches(['.', ',', ';', ':', ')', ']'])
                 .replace("&amp;", "&"),
         )
@@ -307,6 +313,28 @@ mod tests {
             Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0?context=%7b%7d&anon=true")
         );
         assert_eq!(url("no-link"), None);
+    }
+
+    #[test]
+    fn meeting_url_stops_at_html_entities() {
+        for (text, expected) in [
+            ("https://zoom.us/j/123&nbsp;", "https://zoom.us/j/123"),
+            (
+                "https://zoom.us/j/123&nbsp;ID:&nbsp;123",
+                "https://zoom.us/j/123",
+            ),
+            ("&lt;https://zoom.us/j/123&gt;", "https://zoom.us/j/123"),
+            ("&quot;https://zoom.us/j/123&quot;", "https://zoom.us/j/123"),
+            ("https://zoom.us/j/123&lt;br&gt;", "https://zoom.us/j/123"),
+            ("(https://zoom.us/j/123).&nbsp;", "https://zoom.us/j/123"),
+            (
+                "&lt;https://zoom.us/j/123?pwd=a&amp;from=b&gt;",
+                "https://zoom.us/j/123?pwd=a&from=b",
+            ),
+        ] {
+            let url = extract_meeting_url(&json!({ "description": text }));
+            assert_eq!(url.as_deref(), Some(expected), "{text}");
+        }
     }
 
     #[test]
