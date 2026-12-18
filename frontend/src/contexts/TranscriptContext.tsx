@@ -441,9 +441,11 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         return prev;
       }
 
-      // Add new transcript and sort by sequence_id to maintain order
+      // Add new transcript and keep chronological order
       const updated = [...prev, newTranscript];
-      const sorted = updated.sort((a, b) => (a.sequence_id || 0) - (b.sequence_id || 0));
+      const sorted = updated.sort((a, b) =>
+        (a.audio_start_time ?? 0) - (b.audio_start_time ?? 0) || (a.sequence_id || 0) - (b.sequence_id || 0)
+      );
 
       console.log('✅ Added new transcript. New count:', sorted.length);
       console.log('📝 Latest transcript:', {

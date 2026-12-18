@@ -102,7 +102,10 @@ impl RecordingSaver {
                       segment.id, segment.sequence_id, segments.len());
             } else {
                 // New segment, add it
-                segments.push(segment.clone());
+                // Chunks arrive in end order; keep them in start order for reading.
+                let position = segments
+                    .partition_point(|s| s.audio_start_time <= segment.audio_start_time);
+                segments.insert(position, segment.clone());
                 info!("Added new transcript segment {} (seq: {}) - total segments: {}",
                       segment.id, segment.sequence_id, segments.len());
             }
@@ -418,7 +421,7 @@ impl RecordingSaver {
             // Falls back to last transcript segment if duration not provided
             metadata.duration_seconds = recording_duration.or_else(|| {
                 if let Ok(segments) = self.transcript_segments.lock() {
-                    segments.last().map(|seg| seg.audio_end_time)
+                    segments.iter().map(|seg| seg.audio_end_time).reduce(f64::max)
                 } else {
                     None
                 }
@@ -497,5 +500,37 @@ mod speaker_compat_tests {
 
         segment.speaker = Some("Otros".to_string());
         assert_eq!(serde_json::to_value(&segment).unwrap()["speaker"], "Otros");
+    }
+}
+
+#[cfg(test)]
+mod segment_order_tests {
+    use super::*;
+
+    fn segment(sequence_id: u64, start: f64, text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            id: format!("seg_{sequence_id}"),
+            text: text.to_string(),
+            audio_start_time: start,
+            audio_end_time: start + 1.0,
+            duration: 1.0,
+            display_time: "00:00:00".to_string(),
+            confidence: 1.0,
+            sequence_id,
+            speaker: None,
+        }
+    }
+
+    #[test]
+    fn segments_stay_ordered_by_audio_start_time() {
+        let saver = RecordingSaver::new();
+        // Chunks arrive in end order: a long utterance lands after a short overlapping one.
+        saver.add_transcript_segment(segment(0, 5.0, "short"));
+        saver.add_transcript_segment(segment(1, 2.0, "long"));
+        saver.add_transcript_segment(segment(2, 9.0, "later"));
+        saver.add_transcript_segment(segment(0, 5.0, "short updated"));
+
+        let texts: Vec<_> = saver.get_transcript_segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(texts, ["long", "short updated", "later"]);
     }
 }

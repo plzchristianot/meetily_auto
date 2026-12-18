@@ -4,13 +4,14 @@
 
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
-use crate::audio::AudioChunk;
+use crate::audio::{AudioChunk, RecordingDeviceType};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime};
+use tauri_plugin_store::StoreExt;
 
 // Sequence counter for transcript updates
 static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -31,6 +32,24 @@ fn should_emit_transcript(text: &str) -> bool {
 
 fn should_log_transcript_snippet(accepted_count: u64) -> bool {
     accepted_count <= 5 || accepted_count % 25 == 0
+}
+
+/// Speaker label for a transcript segment: the microphone is the user, system audio is everyone else.
+pub fn speaker_label(device: &RecordingDeviceType, user_name: Option<&str>) -> String {
+    match device {
+        RecordingDeviceType::Microphone => user_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Yo")
+            .to_string(),
+        RecordingDeviceType::System => "Otros".to_string(),
+    }
+}
+
+/// The user's name from the `preferences` store. Personal data: never log it.
+fn load_user_display_name<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+    let store = app.store("preferences.json").ok()?;
+    store.get("user_display_name")?.as_str().map(str::to_string)
 }
 
 #[derive(Default)]
@@ -187,6 +206,9 @@ pub fn start_transcription_task<R: Runtime>(
     tokio::spawn(async move {
         info!("Starting transcription worker task");
 
+        // Read once per recording so a session keeps one consistent label.
+        let user_name = load_user_display_name(&app);
+
         let transcription_engine = match super::engine::get_or_init_transcription_engine(&app).await {
             Ok(engine) => engine,
             Err(e) => {
@@ -218,6 +240,7 @@ pub fn start_transcription_task<R: Runtime>(
             let work_receiver_clone = work_receiver.clone();
             let chunks_completed_clone = chunks_completed.clone();
             let chunks_queued_clone = chunks_queued.clone();
+            let user_name = user_name.clone();
 
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
@@ -237,6 +260,7 @@ pub fn start_transcription_task<R: Runtime>(
                     let chunk_timestamp = chunk.timestamp;
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
+                    let speaker = speaker_label(&chunk.device_type, user_name.as_deref());
 
                     if !engine_clone.is_model_loaded().await {
                         stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
@@ -274,7 +298,7 @@ pub fn start_transcription_task<R: Runtime>(
                                     let update = TranscriptUpdate {
                                         text: transcript,
                                         timestamp: format_current_timestamp(),
-                                        source: "Audio".to_string(),
+                                        source: speaker.clone(),
                                         sequence_id,
                                         chunk_start_time: chunk_timestamp,
                                         is_partial,
@@ -282,7 +306,7 @@ pub fn start_transcription_task<R: Runtime>(
                                         audio_start_time: chunk_timestamp,
                                         audio_end_time: chunk_timestamp + chunk_duration,
                                         duration: chunk_duration,
-                                        speaker: None,
+                                        speaker: Some(speaker),
                                     };
 
                                     if app_clone.emit("transcript-update", &update).is_ok() {
@@ -522,6 +546,16 @@ fn format_recording_time(seconds: f64) -> String {
         fn keeps_short_acknowledgements() {
             assert!(should_emit_transcript("Yes"));
             assert!(should_emit_transcript("ok"));
+        }
+
+        #[test]
+        fn speaker_label_maps_devices() {
+            use crate::audio::RecordingDeviceType::{Microphone, System};
+            assert_eq!(speaker_label(&Microphone, Some("Christian")), "Christian");
+            assert_eq!(speaker_label(&Microphone, None), "Yo");
+            assert_eq!(speaker_label(&Microphone, Some("")), "Yo");
+            assert_eq!(speaker_label(&Microphone, Some("   ")), "Yo");
+            assert_eq!(speaker_label(&System, Some("Christian")), "Otros");
         }
 
         #[test]

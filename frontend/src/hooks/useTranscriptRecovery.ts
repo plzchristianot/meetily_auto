@@ -95,8 +95,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const loadMeetingTranscripts = useCallback(async (meetingId: string): Promise<StoredTranscript[]> => {
     try {
       const transcripts = await indexedDBService.getTranscripts(meetingId);
-      // Sort by sequence ID
-      transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
+      // Read chronologically; arrival order follows utterance end, not start
+      transcripts.sort((a, b) => (a.audio_start_time ?? 0) - (b.audio_start_time ?? 0));
       return transcripts;
     } catch (error) {
       console.error('Failed to load meeting transcripts:', error);
@@ -173,7 +173,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         audio_start_time: (t as any).audio_start_time,
         audio_end_time: (t as any).audio_end_time,
         duration: (t as any).duration,
-        speaker: (t as any).speaker,
+        speaker: t.speaker,
       }));
 
       // 6. Save to backend database using existing save utilities
