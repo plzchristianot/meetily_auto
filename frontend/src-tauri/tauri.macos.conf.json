@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "macOS": {
+      "frameworks": [
+        "../../target/release/libsherpa-onnx-c-api.dylib",
+        "../../target/release/libonnxruntime.dylib"
+      ]
+    }
+  }
+}

@@ -50,6 +50,9 @@ pub mod retranscription;
 // Import module (import external audio files as new meetings)
 pub mod import;
 
+// Speaker diarization of the saved system track (phase 2 speaker labels)
+pub mod diarization;
+
 pub use devices::{
     default_input_device, default_output_device, device_from_id, get_device_and_config, list_audio_devices,
     parse_audio_device, trigger_audio_permission,

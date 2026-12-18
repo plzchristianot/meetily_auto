@@ -959,7 +959,7 @@ pub async fn api_save_meeting_title<R: Runtime>(
 
 #[tauri::command]
 pub async fn api_save_transcript<R: Runtime>(
-    _app: AppHandle<R>,
+    app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_title: String,
     transcripts: Vec<serde_json::Value>,
@@ -1009,6 +1009,13 @@ pub async fn api_save_transcript<R: Runtime>(
                 saved_folder.as_deref(),
             )
             .await;
+            // Split "Otros" into "Hablante N" in the background, if the models are there.
+            crate::audio::diarization::spawn_after_save(
+                app,
+                pool.clone(),
+                meeting_id.clone(),
+                saved_folder,
+            );
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Transcript saved successfully",

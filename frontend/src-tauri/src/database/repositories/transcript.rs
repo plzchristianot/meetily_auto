@@ -118,6 +118,44 @@ impl TranscriptsRepository {
         Ok(results)
     }
 
+    /// Id, speaker and audio times of every segment of a meeting (no text).
+    pub async fn speaker_rows(
+        pool: &SqlitePool,
+        meeting_id: &str,
+    ) -> Result<Vec<(String, Option<String>, Option<f64>, Option<f64>)>, SqlxError> {
+        sqlx::query_as(
+            "SELECT id, speaker, audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ?",
+        )
+        .bind(meeting_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// Sets each `(id, old, new)` speaker in one transaction. A row whose label is no longer
+    /// `old` (renamed meanwhile) is left alone. Returns how many rows changed.
+    pub async fn apply_speaker_labels(
+        pool: &SqlitePool,
+        meeting_id: &str,
+        changes: &[(String, String, String)],
+    ) -> Result<u64, SqlxError> {
+        let mut transaction = pool.begin().await?;
+        let mut changed = 0;
+        for (id, old, new) in changes {
+            changed += sqlx::query(
+                "UPDATE transcripts SET speaker = ? WHERE id = ? AND meeting_id = ? AND speaker = ?",
+            )
+            .bind(new)
+            .bind(id)
+            .bind(meeting_id)
+            .bind(old)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        }
+        transaction.commit().await?;
+        Ok(changed)
+    }
+
     /// Helper function to extract a snippet of text around the first match of a query.
     fn get_match_context(transcript: &str, query: &str) -> String {
         let transcript_lower = transcript.to_lowercase();
@@ -198,5 +236,64 @@ mod tests {
             .transcripts
             .iter()
             .any(|t| t.text == "first" && t.speaker.as_deref() == Some("Yo")));
+    }
+
+    #[tokio::test]
+    async fn applies_speaker_labels_only_where_unchanged() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let segment = |text: &str, start: f64, speaker: &str| TranscriptSegment {
+            id: text.to_string(),
+            text: text.to_string(),
+            timestamp: "10:00:00".to_string(),
+            audio_start_time: Some(start),
+            audio_end_time: Some(start + 1.0),
+            duration: Some(1.0),
+            speaker: Some(speaker.to_string()),
+        };
+        let mine = TranscriptsRepository::save_transcript(
+            &pool,
+            "Synthetic",
+            &[segment("a", 0.0, "Otros"), segment("b", 2.0, "Yo"), segment("c", 4.0, "Otros")],
+            None,
+        )
+        .await
+        .unwrap();
+        let other = TranscriptsRepository::save_transcript(&pool, "Other", &[segment("d", 0.0, "Otros")], None)
+            .await
+            .unwrap();
+
+        let rows = TranscriptsRepository::speaker_rows(&pool, &mine).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        let id_at = |start: f64| rows.iter().find(|r| r.2 == Some(start)).unwrap().0.clone();
+        let other_id = TranscriptsRepository::speaker_rows(&pool, &other).await.unwrap()[0].0.clone();
+
+        let changes = vec![
+            (id_at(0.0), "Otros".to_string(), "Hablante 1".to_string()),
+            // Renamed by the user since it was read.
+            (id_at(4.0), "Hablante 9".to_string(), "Hablante 2".to_string()),
+            // Belongs to another meeting.
+            (other_id, "Otros".to_string(), "Hablante 1".to_string()),
+        ];
+        let changed = TranscriptsRepository::apply_speaker_labels(&pool, &mine, &changes).await.unwrap();
+        assert_eq!(changed, 1);
+
+        let speakers = |rows: Vec<(String, Option<String>, Option<f64>, Option<f64>)>| {
+            let mut v: Vec<_> = rows.into_iter().map(|r| (r.2.unwrap() as i32, r.1.unwrap())).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            speakers(TranscriptsRepository::speaker_rows(&pool, &mine).await.unwrap()),
+            vec![(0, "Hablante 1".into()), (2, "Yo".into()), (4, "Otros".into())]
+        );
+        assert_eq!(
+            TranscriptsRepository::speaker_rows(&pool, &other).await.unwrap()[0].1.as_deref(),
+            Some("Otros")
+        );
     }
 }
