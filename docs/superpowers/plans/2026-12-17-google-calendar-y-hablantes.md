@@ -1,5 +1,7 @@
 # Google Calendar + aviso para grabar + hablantes — Plan de implementación
 
+> **Alcance actual:** solo tareas 1–9. Lo relativo a diarización y perfiles de voz quedó cancelado.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Avisar en macOS antes de cada reunión de Google Calendar con un botón "Grabar", y etiquetar la transcripción por hablante: tu nombre / "Otros", luego "Hablante N", y por último el nombre del invitado reconocido por su voz.
@@ -199,84 +201,6 @@
 
 ---
 
-## FASE 2 — Hablante 1..N
+## FASES 2 y 3 (tareas 10–13): canceladas
 
-### Task 10: Guardar la pista del sistema durante la grabación
-
-**Files:**
-- Modify: `frontend/src-tauri/src/audio/pipeline.rs` (sender extra opcional `system_track_sender`), `audio/recording_saver.rs` (escribe `system_16k.wav` mono en la carpeta de la reunión y lo cierra en el flush)
-- Test: `recording_saver.rs`
-
-- [ ] **Step 1:** Test `system_track_written_and_finalized`: al enviar chunks del sistema y detener, el WAV es válido, tiene 16 kHz y la duración esperada ±50 ms. Además, `mixed_recording_unchanged`.
-- [ ] **Step 2–4:** FAIL → implementar (reutilizando `AudioBufferPool`) → PASS.
-- [ ] **Step 5:** Commit: `feat(audio): save system-only track for diarization`.
-
-### Task 11: Diarización local y asignación a segmentos
-
-**Files:**
-- Create: `frontend/src-tauri/src/audio/diarization/{mod.rs, engine.rs, assign.rs}`; descarga de modelos (segmentación pyannote ONNX + embeddings 3D-Speaker) siguiendo el patrón de `parakeet_engine` para descargar y gestionar modelos
-- Modify: `Cargo.toml` (`sherpa-rs`), `lib.rs` (comando `diarize_meeting(meeting_id) -> Result<u32 /*speakers*/, String>`, que se lanza automáticamente al terminar la grabación si los modelos están presentes y emite `diarization-progress`)
-- Test: `assign.rs`
-
-**Interfaces:**
-- Produces: `struct Turn { start: f64, end: f64, speaker: u32 }`; `struct DiarizationResult { turns: Vec<Turn>, centroids: HashMap<u32, Vec<f32>> }` (el embedding promedio, normalizado L2, de cada hablante; lo consume la Tarea 13); `pub fn assign_speakers(segments: &[(String /*id*/, f64, f64)], turns: &[Turn]) -> Vec<(String, String /*"Hablante N"*/)>`, que asigna a cada segmento "Otros" el turno con mayor solapamiento y renumera a los hablantes por orden de aparición desde 1. Los segmentos "Yo" no se tocan.
-
-- [ ] **Step 1:** Tests: `assigns_max_overlap`, `renumbers_by_first_appearance` (los ids 7 y 2 → "Hablante 1" y "Hablante 2"), `no_overlap_keeps_otros`, `yo_segments_untouched`.
-- [ ] **Step 2–4:** FAIL → implementar `assign` y `engine` (`spawn_blocking`) → PASS.
-- [ ] **Step 5:** Verificación manual con una grabación sintética de 2 o 3 voces (TTS). Anotar el resultado.
-- [ ] **Step 6:** Commit: `feat(diarization): label remote speakers after recording`.
-
-### Task 12: Renombrar hablantes con los invitados
-
-**Files:**
-- Modify: `frontend/src-tauri/src/database/repositories/transcript.rs` (`rename_speaker(meeting_id, from, to) -> u64`), comandos `rename_speaker` y `get_meeting_attendees`
-- Modify: la vista de detalle de reunión (`frontend/src/components/MeetingDetails/`): al hacer clic en una etiqueta se abre un menú con los invitados y texto libre
-- Test: repositorio (Rust) y `frontend/tests/components/rename-speaker.test.tsx`
-
-- Produces: `rename_speaker(meeting_id, from, to, attendee_email: Option<String>)`. Si viene `attendee_email`, también llama a `voice_profiles::learn` (Tarea 13) con el centroide de ese hablante, guardado en la tabla `meeting_speakers` (Tarea 13).
-
-- [ ] **Step 1:** Tests: `rename_updates_only_that_meeting_and_label`; en bun, `choosing attendee calls rename_speaker`.
-- [ ] **Step 2–4:** FAIL → implementar → PASS.
-- [ ] **Step 5:** Commit: `feat(transcript): rename speakers to attendees`.
-
----
-
-## FASE 3 — Reconocimiento automático de invitados por voz
-
-### Task 13: Perfiles de voz y asignación automática
-
-**Files:**
-- Create: `frontend/src-tauri/src/audio/diarization/voice_profiles.rs`
-- Create migración: `frontend/src-tauri/migrations/20261217000001_voice_profiles.sql`:
-  `CREATE TABLE voice_profiles (email TEXT PRIMARY KEY, display_name TEXT, embedding BLOB NOT NULL, samples INTEGER NOT NULL, updated_at TEXT NOT NULL);` y
-  `CREATE TABLE meeting_speakers (meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, label TEXT NOT NULL, embedding BLOB NOT NULL, PRIMARY KEY (meeting_id, label));`
-- Modify: `diarization/mod.rs` (tras `assign_speakers`, guardar los centroides en `meeting_speakers` y ejecutar `match_attendees`), `CalendarSettings.tsx` (sección "Perfiles de voz": lista y botón "Borrar todos" / borrar uno), comandos `list_voice_profiles`, `delete_voice_profile(email)` y `delete_all_voice_profiles`
-- Test: `voice_profiles.rs` (`#[cfg(test)]`, sqlite en memoria)
-
-**Interfaces:**
-- Consumes: `DiarizationResult.centroids` (Tarea 11), `meeting_attendees` (Tarea 8), `rename_speaker` (Tarea 12).
-- Produces:
-  - `pub const MATCH_THRESHOLD: f32 = 0.70;` y `pub const MATCH_MARGIN: f32 = 0.05;`
-  - `pub fn cosine(a: &[f32], b: &[f32]) -> f32`
-  - `pub fn match_attendees(speakers: &HashMap<String /*"Hablante N"*/, Vec<f32>>, candidates: &[(String /*email*/, String /*nombre*/, Vec<f32>)]) -> HashMap<String /*"Hablante N"*/, String /*nombre*/>`: asignación uno a uno de forma voraz, en orden de similitud descendente. Un par solo se acepta si la similitud es ≥ `MATCH_THRESHOLD` y supera por al menos `MATCH_MARGIN` a la segunda mejor opción de ese hablante.
-  - `pub async fn learn(pool, email: &str, name: &str, embedding: &[f32])`: el perfil nuevo se crea con `samples=1`; si ya existe, se actualiza con un promedio móvil `(e*n + x)/(n+1)`, se renormaliza en L2 y `samples` se limita a 20.
-  - Los candidatos son solo los invitados de esa reunión que tienen perfil y no son el usuario. Las etiquetas que se renombran en la base de datos pasan por el mismo `rename_speaker`.
-
-- [ ] **Step 1:** Tests:
-  - `cosine_identical_is_one`, `cosine_orthogonal_is_zero`.
-  - `matches_above_threshold`: Hablante 1 ≈ Ana (0.9) → "Ana".
-  - `below_threshold_stays_unnamed`: 0.6 → no se asigna.
-  - `ambiguous_margin_stays_unnamed`: Ana 0.80 y Beto 0.78 para el mismo hablante → no se asigna.
-  - `one_to_one`: dos hablantes parecidos a Ana → solo el mejor se llama Ana.
-  - `only_meeting_attendees_considered`: un perfil de alguien que no fue invitado nunca se usa.
-  - `learn_creates_then_averages`: dos llamadas → `samples=2` y un embedding normalizado igual al promedio.
-  - `delete_all_removes_profiles`.
-- [ ] **Step 2:** `cargo test --lib audio::diarization::voice_profiles` → FAIL.
-- [ ] **Step 3:** Implementar. Los embeddings se guardan como BLOB `f32` little-endian. Los logs solo registran conteos, nunca nombres ni emails.
-- [ ] **Step 4:** Tests → PASS.
-- [ ] **Step 5:** Verificación manual con voces sintéticas (TTS):
-  - Reunión A: asignar "Hablante 1 → Ana" a mano.
-  - Reunión B con Ana invitada: debe salir "Ana" automáticamente.
-  - Reunión C sin Ana invitada: debe salir "Hablante N".
-  - Borrar los perfiles en Ajustes y repetir B: debe salir "Hablante N".
-- [ ] **Step 6:** Commit: `feat(diarization): recognize attendees by voice profile`.
+El usuario canceló el reconocimiento de voces el 2026-12-17. Las tareas 10 y 11 se revirtieron; 12 y 13 no se iniciaron.

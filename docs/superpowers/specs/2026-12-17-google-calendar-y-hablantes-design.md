@@ -2,6 +2,9 @@
 
 Fecha: 2026-12-17 · Estado: aprobado por el usuario
 
+> **Cambio de alcance (2026-12-17):** el usuario canceló el reconocimiento de voces (objetivos 5 y 6).
+> Lo que abajo menciona diarización, "Hablante N" o perfiles de voz ya no aplica.
+
 ## Intención
 
 Uso personal en macOS. Conectar la cuenta de Google para que Meetily avise poco antes de cada
