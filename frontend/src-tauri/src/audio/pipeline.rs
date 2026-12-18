@@ -10,6 +10,7 @@ use super::devices::AudioDevice;
 use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
 use super::vad::{ContinuousVadProcessor, SpeechSegment};
+use super::echo_gate::{is_echo, SystemHistory, MAX_ECHO_DELAY_MS};
 
 /// How long a silence must last before the VAD closes a speech segment, and
 /// therefore how long the audio clips handed to the ASR engine are.
@@ -934,6 +935,7 @@ enum VadOperation {
 struct PipelineLogStats {
     emitted: u64,
     short: u64,
+    echo_dropped: u64,
     vad_process_invalid_data_failures: u64,
     vad_process_inference_failures: u64,
     vad_flush_invalid_data_failures: u64,
@@ -982,6 +984,9 @@ pub struct AudioPipeline {
     // every window, which keeps their timestamps on the same timeline.
     mic_vad: ContinuousVadProcessor,
     sys_vad: ContinuousVadProcessor,
+    // System audio on the VAD timeline, to recognize its echo in mic segments.
+    system_history: SystemHistory,
+    system_history_samples: usize,
     sample_rate: u32,
     chunk_id_counter: u64,
     last_summary_time: std::time::Instant,
@@ -1059,6 +1064,8 @@ impl AudioPipeline {
             state,
             mic_vad,
             sys_vad,
+            system_history: SystemHistory::default(),
+            system_history_samples: 0,
             sample_rate,
             chunk_id_counter: 0,
             last_summary_time: std::time::Instant::now(),
@@ -1142,6 +1149,8 @@ impl AudioPipeline {
         let mixed_with_gain = mixed_clean;
 
         // STEP 3: Send each channel's speech for transcription (VAD + Whisper)
+        // The history goes first: a mic segment closing now needs this window.
+        self.remember_system_audio(sys_window);
         match self.mic_vad.process_audio(mic_window) {
             Ok(segments) => self.send_segments(segments, DeviceType::Microphone),
             Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
@@ -1164,6 +1173,27 @@ impl AudioPipeline {
         }
     }
 
+    fn remember_system_audio(&mut self, sys_window: &[f32]) {
+        // The VAD's own resampler, so both count samples identically.
+        match self.sys_vad.resample_to_16k(sys_window) {
+            Ok(samples) => {
+                let start_ms = self.system_history_samples as f64 / 16.0;
+                self.system_history.push(&samples, start_ms);
+                self.system_history_samples += samples.len();
+            }
+            Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
+        }
+    }
+
+    fn is_system_echo(&self, segment: &SpeechSegment) -> bool {
+        let start_ms = segment.start_timestamp_ms;
+        let end_ms = start_ms + segment.samples.len() as f64 / 16.0;
+        let lead_ms = start_ms - f64::from(MAX_ECHO_DELAY_MS);
+        // A segment older than the history cannot be judged whole, so it is kept.
+        self.system_history.covers(lead_ms)
+            && is_echo(&segment.samples, &self.system_history.slice(lead_ms, end_ms), 16000)
+    }
+
     fn flush_remaining_audio(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.mix_ready(true, 0.0);
@@ -1183,6 +1213,10 @@ impl AudioPipeline {
         for segment in segments {
             if segment.samples.len() < 800 {
                 self.log_stats.short += 1;
+                continue;
+            }
+            if device_type == DeviceType::Microphone && self.is_system_echo(&segment) {
+                self.log_stats.echo_dropped += 1;
                 continue;
             }
             self.log_stats
@@ -1211,11 +1245,11 @@ impl AudioPipeline {
             stats.duration_sum_ms / stats.emitted as f64
         };
         if final_summary {
-            info!("Audio pipeline summary; emitted={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
+            info!("Audio pipeline summary; emitted={}, short={}, echo_dropped={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.short, stats.echo_dropped, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
         } else if stats.vad_process_invalid_data_failures > 0 || stats.vad_process_inference_failures > 0 || stats.vad_flush_invalid_data_failures > 0 || stats.vad_flush_inference_failures > 0 || stats.send_failures > 0 || mic_dropped > 0 || system_dropped > 0 {
-            warn!("Audio pipeline summary; emitted={}, short={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}", stats.emitted, stats.short, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped);
+            warn!("Audio pipeline summary; emitted={}, short={}, echo_dropped={}, vad_process_invalid_data_failures={}, vad_process_inference_failures={}, vad_flush_invalid_data_failures={}, vad_flush_inference_failures={}, send_failures={}, mic_dropped_samples={}, system_dropped_samples={}", stats.emitted, stats.short, stats.echo_dropped, stats.vad_process_invalid_data_failures, stats.vad_process_inference_failures, stats.vad_flush_invalid_data_failures, stats.vad_flush_inference_failures, stats.send_failures, mic_dropped, system_dropped);
         } else {
-            debug!("Audio pipeline summary; emitted={}, short={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.short, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
+            debug!("Audio pipeline summary; emitted={}, short={}, echo_dropped={}, segment_min_ms={:.1}, segment_mean_ms={:.1}, segment_max_ms={:.1}", stats.emitted, stats.short, stats.echo_dropped, stats.duration_min_ms.unwrap_or(0.0), mean_duration_ms, stats.duration_max_ms);
         }
         self.last_summary_time = std::time::Instant::now();
     }
@@ -1364,6 +1398,7 @@ mod tests {
         stats.record_segment(10.0);
         stats.record_segment(30.0);
         stats.short = 1;
+        stats.echo_dropped = 2;
         for operation in [VadOperation::Process, VadOperation::Flush] {
             stats.record_vad_failure(
                 operation,
@@ -1374,6 +1409,7 @@ mod tests {
         let snapshot = stats.snapshot_and_reset();
         assert_eq!(snapshot.emitted, 2);
         assert_eq!(snapshot.short, 1);
+        assert_eq!(snapshot.echo_dropped, 2);
         assert_eq!(snapshot.vad_process_invalid_data_failures, 1);
         assert_eq!(snapshot.vad_process_inference_failures, 1);
         assert_eq!(snapshot.vad_flush_invalid_data_failures, 1);
@@ -1565,12 +1601,61 @@ mod per_channel_vad_tests {
         assert!(harness.recording.try_recv().is_err());
     }
 
+    /// `source` as the mic picks it up from the speakers, 120 ms later.
+    fn echo(source: &[f32]) -> Vec<f32> {
+        let mut out = silence(0.12);
+        out.extend(source[..source.len() - out.len()].iter().map(|x| x * 0.3));
+        out
+    }
+
+    #[test]
+    fn mic_echo_of_system_audio_is_dropped() {
+        let mut harness = Harness::new();
+        let (talking, _) = one_channel_speech();
+        harness.feed(&echo(&talking), &talking);
+        harness.pipeline.flush_remaining_audio().unwrap();
+        let chunks = harness.transcribed();
+        assert!(!chunks.is_empty());
+        assert!(devices(&chunks).iter().all(|d| *d == DeviceType::System));
+        assert!(harness.pipeline.log_stats.echo_dropped > 0);
+    }
+
+    #[test]
+    fn echo_still_open_at_stop_is_dropped_by_the_flush() {
+        let mut harness = Harness::new();
+        let mut talking = silence(0.6);
+        talking.extend(speech(1.8));
+        harness.feed(&echo(&talking), &talking);
+        assert!(harness.transcribed().is_empty(), "speech is still open before stop");
+        harness.pipeline.flush_remaining_audio().unwrap();
+        assert_eq!(devices(&harness.transcribed()), [DeviceType::System]);
+        assert_eq!(harness.pipeline.log_stats.echo_dropped, 1);
+    }
+
+    #[test]
+    fn speech_after_a_minute_of_silence_flushes_with_a_session_timestamp() {
+        let mut audio = silence(60.0);
+        audio.extend(speech(2.4));
+        let mut vad = ContinuousVadProcessor::new(RATE as u32, VAD_REDEMPTION_TIME_MS).unwrap();
+        let mut segments = Vec::new();
+        for window in audio.chunks(WINDOW) {
+            segments.extend(vad.process_audio(window).unwrap());
+        }
+        assert!(segments.is_empty(), "speech is still open before stop");
+        segments.extend(vad.flush().unwrap());
+        let start = segments.first().expect("no speech detected").start_timestamp_ms;
+        assert!((start - 60_000.0).abs() < 500.0, "start at {start} ms");
+    }
+
     #[test]
     fn flush_emits_tail_of_both_channels() {
         let mut harness = Harness::new();
         let mut talking = silence(0.6);
         talking.extend(speech(1.8));
-        harness.feed(&talking, &talking);
+        // Independent voices on each channel; identical audio would be an echo.
+        let mut other = silence(0.6);
+        other.extend(speech(2.4).split_off((0.6 * RATE as f32) as usize));
+        harness.feed(&talking, &other);
         assert!(harness.transcribed().is_empty(), "speech is still open before stop");
         harness.pipeline.flush_remaining_audio().unwrap();
         assert_eq!(devices(&harness.transcribed()), [DeviceType::Microphone, DeviceType::System]);
