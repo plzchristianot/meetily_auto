@@ -204,3 +204,29 @@
 ## FASES 2 y 3 (tareas 10–13): canceladas
 
 El usuario canceló el reconocimiento de voces el 2026-12-17. Las tareas 10 y 11 se revirtieron; 12 y 13 no se iniciaron.
+
+---
+
+### Task 14: Leer los calendarios de macOS (EventKit) en lugar de Google
+
+Reemplaza el origen de datos de las tareas 5, 6 y 9. El programador de avisos, la notificación y el inicio de grabación (7 y 8) se conservan.
+
+**Files:**
+- Create: `frontend/src-tauri/src/calendar/eventkit.rs` (solo macOS; otras plataformas devuelven "no disponible")
+- Modify: `calendar/{mod,commands,scheduler,settings,model}.rs`, `lib.rs`, `Cargo.toml` (`objc2-event-kit`), `frontend/src-tauri/Info.plist`, `frontend/src-tauri/entitlements.plist`, `CalendarSettings.tsx`, `calendarService.ts`, tests
+- Delete: `calendar/{oauth,token_store,google_api}.rs`, sus fixtures, las variables `GOOGLE_CLIENT_ID/SECRET` en build.rs y las dependencias que queden sin uso
+
+**Interfaces:**
+- Conserva `CalendarEvent { id, calendar_id, title, start, end, meeting_url, attendees }`.
+- Comandos: `calendar_status() -> { permission: "granted" | "denied" | "not_determined" | "unavailable" }`, `calendar_request_access()`, `calendar_list_calendars() -> Vec<{ id, title, source }>`; `calendar_get_settings`/`calendar_set_settings` sin cambios. Se eliminan `calendar_connect` y `calendar_disconnect`.
+- `calendar_ids` vacío = todos los calendarios de eventos.
+
+**Reglas:**
+- Excluir eventos de todo el día, cancelados y los que el usuario rechazó (`isCurrentUser` + declined). El usuario y las salas no cuentan como invitados.
+- `meeting_url`: del campo url, luego location, luego notes, con las mismas reglas de extracción actuales (incluidas las entidades HTML).
+- El permiso solo se pide desde el botón de Ajustes, nunca al arrancar. Sin bundle `.app` devuelve `unavailable` sin crashear.
+- `NSCalendarsFullAccessUsageDescription` y `NSCalendarsUsageDescription` en Info.plist; entitlement `com.apple.security.personal-information.calendars`.
+- Un cambio en el calendario (`EKEventStoreChangedNotification`) o en los ajustes fuerza una relectura sin esperar 5 min, si es práctico.
+- Sin llamadas de red. No registrar títulos ni emails.
+
+**Tests:** filtrado y mapeo como funciones puras sobre una estructura intermedia (sin EventKit real), extracción de URL, dedupe, permiso denegado → sin avisos, y UI (botón "Permitir acceso al Calendario", estado denegado con instrucción para Ajustes del Sistema, casillas de calendarios).

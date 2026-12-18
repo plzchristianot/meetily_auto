@@ -5,6 +5,11 @@ Fecha: 2026-12-17 · Estado: aprobado por el usuario
 > **Cambio de alcance (2026-12-17):** el usuario canceló el reconocimiento de voces (objetivos 5 y 6).
 > Lo que abajo menciona diarización, "Hablante N" o perfiles de voz ya no aplica.
 
+> **Cambio de fuente de calendario (2026-12-17, aprobado):** se reemplaza la conexión OAuth con Google por
+> la lectura de los calendarios de macOS (EventKit), que ya sincroniza la cuenta de Google del usuario.
+> Los objetivos 1 y 2 se leen así: dar permiso de Calendario desde Ajustes y elegir calendarios.
+> Lo relativo a OAuth, tokens y Keychain ya no aplica.
+
 ## Intención
 
 Uso personal en macOS. Conectar la cuenta de Google para que Meetily avise poco antes de cada
