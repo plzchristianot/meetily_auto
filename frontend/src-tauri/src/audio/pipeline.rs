@@ -996,6 +996,8 @@ pub struct AudioPipeline {
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    // System audio alone at 16 kHz, on the same timeline as the VADs and the mix.
+    system_track_sender: Option<mpsc::UnboundedSender<Vec<f32>>>,
 }
 
 impl AudioPipeline {
@@ -1074,6 +1076,7 @@ impl AudioPipeline {
             ring_buffer,
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
+            system_track_sender: None,
         })
     }
 
@@ -1180,6 +1183,10 @@ impl AudioPipeline {
                 let start_ms = self.system_history_samples as f64 / 16.0;
                 self.system_history.push(&samples, start_ms);
                 self.system_history_samples += samples.len();
+                if let Some(sender) = &self.system_track_sender {
+                    // A track writer that gave up is not the pipeline's concern.
+                    let _ = sender.send(samples);
+                }
             }
             Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
         }
@@ -1278,6 +1285,7 @@ impl AudioPipelineManager {
         target_chunk_duration_ms: u32,
         sample_rate: u32,
         recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+        system_track_sender: Option<mpsc::UnboundedSender<Vec<f32>>>,
         mic_device_name: String,
         mic_device_kind: super::device_detection::InputDeviceKind,
         system_device_name: String,
@@ -1309,6 +1317,7 @@ impl AudioPipelineManager {
         // CRITICAL FIX: Connect recording sender to receive pre-mixed audio
         // This ensures both mic AND system audio are captured in recordings
         pipeline.recording_sender_for_mixed = recording_sender;
+        pipeline.system_track_sender = system_track_sender;
 
         let handle = tokio::spawn(async move {
             pipeline.run().await
@@ -1599,6 +1608,41 @@ mod per_channel_vad_tests {
             assert_eq!(chunk.device_type, DeviceType::Microphone);
         }
         assert!(harness.recording.try_recv().is_err());
+    }
+
+    #[test]
+    fn system_track_covers_the_same_timeline_as_the_recording() {
+        let mut harness = Harness::new();
+        let (sender, mut track) = mpsc::unbounded_channel();
+        harness.pipeline.system_track_sender = Some(sender);
+        let mic = speech(1.8);
+        let mut system = silence(0.6);
+        system.extend(speech(1.2));
+        harness.feed(&mic, &system);
+
+        let track: Vec<f32> = std::iter::from_fn(|| track.try_recv().ok()).flatten().collect();
+        assert_eq!(track.len(), system.len() / 3);
+        // System audio only: the mic talks through the silent first 600 ms.
+        assert!(track[..9_000].iter().all(|&s| s == 0.0));
+        assert!(track[9_600..].iter().any(|&s| s.abs() > 0.1));
+    }
+
+    #[test]
+    fn mixed_recording_unchanged() {
+        let mut plain = Harness::new();
+        let mut tracked = Harness::new();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        // A dead track writer must not matter either.
+        drop(receiver);
+        tracked.pipeline.system_track_sender = Some(sender);
+        let mic = speech(1.8);
+        let system = speech(1.8);
+        plain.feed(&mic, &system);
+        tracked.feed(&mic, &system);
+        while let Ok(expected) = plain.recording.try_recv() {
+            assert_eq!(tracked.recording.try_recv().unwrap().data, expected.data);
+        }
+        assert!(tracked.recording.try_recv().is_err());
     }
 
     /// `source` as the mic picks it up from the speakers, 120 ms later.

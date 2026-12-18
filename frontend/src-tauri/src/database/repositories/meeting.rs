@@ -1,3 +1,4 @@
+use crate::audio::constants::SYSTEM_TRACK_FILE;
 use crate::api::{MeetingDetails, MeetingTranscript};
 use crate::database::models::{MeetingModel, Transcript};
 use chrono::Utc;
@@ -25,10 +26,26 @@ impl MeetingsRepository {
         let mut conn = pool.acquire().await?;
         let mut transaction = conn.begin().await?;
 
+        let folder: Option<Option<String>> =
+            sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
+                .bind(meeting_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+
         match delete_meeting_with_transaction(&mut transaction, meeting_id).await {
             Ok(success) => {
                 if success {
                     transaction.commit().await?;
+                    // The voices of the other participants go with the meeting.
+                    if let Some(folder) = folder.flatten() {
+                        let track = std::path::Path::new(&folder).join(SYSTEM_TRACK_FILE);
+                        match std::fs::remove_file(track) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                error!("Failed to delete the system audio track: {}", e.kind())
+                            }
+                            _ => {}
+                        }
+                    }
                     info!(
                         "Successfully deleted meeting {} and all associated data",
                         meeting_id
@@ -272,4 +289,33 @@ async fn delete_meeting_with_transaction(
         .await?;
 
     Ok(result.rows_affected() > 0)
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deleting_a_meeting_removes_its_system_track() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("system_16k.wav"), b"fake").unwrap();
+        std::fs::write(folder.path().join("audio.mp4"), b"fake").unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES ('m1', 'Synthetic', '2026-01-01', '2026-01-01', ?)")
+            .bind(folder.path().to_str().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(MeetingsRepository::delete_meeting(&pool, "m1").await.unwrap());
+
+        assert!(!folder.path().join("system_16k.wav").exists());
+        // The user's recording is left where it was, as before.
+        assert!(folder.path().join("audio.mp4").exists());
+    }
 }

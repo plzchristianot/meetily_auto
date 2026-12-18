@@ -246,6 +246,11 @@ pub async fn recover_audio_from_checkpoints(
     let folder_path = PathBuf::from(&meeting_folder);
     let checkpoints_dir = folder_path.join(".checkpoints");
 
+    // Even a meeting too short to have checkpoints may have a system audio track.
+    if let Err(error) = super::recording_saver::repair_system_track(&folder_path) {
+        warn!("Failed to repair the system audio track: {}", error.kind());
+    }
+
     // Check if checkpoints directory exists
     if !checkpoints_dir.exists() {
         info!("No checkpoints directory found");

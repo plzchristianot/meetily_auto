@@ -5,10 +5,14 @@ use log::{info, warn, error};
 use tauri::{AppHandle, Runtime, Emitter};
 use tokio::sync::mpsc;
 use serde::{Serialize, Deserialize};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use tokio::task::JoinHandle;
 
 use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
+use super::constants::SYSTEM_TRACK_FILE;
 use super::incremental_saver::IncrementalAudioSaver;
 
 /// Structured transcript segment for JSON export
@@ -48,6 +52,78 @@ pub struct DeviceInfo {
     pub system_audio: Option<String>,
 }
 
+const WAV_HEADER_LEN: u64 = 44;
+
+/// Header of a 16 kHz, 16-bit, mono PCM WAV holding `data_len` bytes of samples.
+fn wav_header(data_len: u32) -> [u8; WAV_HEADER_LEN as usize] {
+    let mut header = [0; WAV_HEADER_LEN as usize];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&data_len.saturating_add(36).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    header[24..28].copy_from_slice(&16_000u32.to_le_bytes());
+    header[28..32].copy_from_slice(&32_000u32.to_le_bytes()); // bytes per second
+    header[32..34].copy_from_slice(&2u16.to_le_bytes()); // block align
+    header[34..36].copy_from_slice(&16u16.to_le_bytes()); // bits per sample
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_len.to_le_bytes());
+    header
+}
+
+/// Appends system audio until the pipeline drops its sender. The header is brought
+/// up to date after every window, so a crash leaves a readable file behind.
+fn write_system_track(
+    path: &Path,
+    mut receiver: mpsc::UnboundedReceiver<Vec<f32>>,
+) -> std::io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(&wav_header(0))?;
+    let mut data_len = 0u32;
+    let mut bytes = Vec::new();
+    while let Some(samples) = receiver.blocking_recv() {
+        bytes.clear();
+        for sample in samples {
+            let value = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        file.seek(SeekFrom::Start(WAV_HEADER_LEN + u64::from(data_len)))?;
+        file.write_all(&bytes)?;
+        // WAV sizes are 32-bit, about 37 hours of this format.
+        data_len = data_len
+            .checked_add(bytes.len() as u32)
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        file.rewind()?;
+        file.write_all(&wav_header(data_len))?;
+    }
+    Ok(())
+}
+
+/// Makes the header of a track cut off by a crash match what reached the disk.
+pub(crate) fn repair_system_track(folder: &Path) -> std::io::Result<()> {
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(folder.join(SYSTEM_TRACK_FILE))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut header = [0; WAV_HEADER_LEN as usize];
+    file.read_exact(&mut header)?;
+    if &header[0..4] != b"RIFF" || &header[36..40] != b"data" {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    // Whole samples only.
+    let data_len = u32::try_from((file.metadata()?.len() - WAV_HEADER_LEN) & !1)
+        .map_err(|_| std::io::ErrorKind::FileTooLarge)?;
+    file.set_len(WAV_HEADER_LEN + u64::from(data_len))?;
+    file.rewind()?;
+    file.write_all(&wav_header(data_len))
+}
+
 /// New recording saver using incremental saving strategy
 pub struct RecordingSaver {
     incremental_saver: Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
@@ -56,6 +132,7 @@ pub struct RecordingSaver {
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
+    system_track: Option<JoinHandle<()>>,
 }
 
 impl RecordingSaver {
@@ -67,6 +144,7 @@ impl RecordingSaver {
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
+            system_track: None,
         }
     }
 
@@ -222,6 +300,31 @@ impl RecordingSaver {
         }
     }
 
+    /// Save the system audio beside the recording. Call after `start_accumulation`:
+    /// without a meeting folder and auto-save, the receiver is dropped unused.
+    /// It has its own task, so its failures cannot reach the mixed recording.
+    pub fn start_system_track(&mut self, receiver: mpsc::UnboundedReceiver<Vec<f32>>) {
+        let (Some(folder), Some(_)) = (&self.meeting_folder, &self.incremental_saver) else {
+            return;
+        };
+        let path = folder.join(SYSTEM_TRACK_FILE);
+        self.system_track = Some(tokio::task::spawn_blocking(move || {
+            if let Err(error) = write_system_track(&path, receiver) {
+                warn!("Stopped saving the system audio track: {}", error.kind());
+            }
+        }));
+    }
+
+    /// Wait for the track to be written out. The pipeline must have stopped.
+    async fn finish_system_track(&mut self) {
+        if let Some(task) = self.system_track.take() {
+            // The file is readable either way, so never hold up saving the recording.
+            if tokio::time::timeout(std::time::Duration::from_secs(5), task).await.is_err() {
+                warn!("The system audio track is still being written");
+            }
+        }
+    }
+
     /// Initialize meeting folder structure and metadata
     ///
     /// # Arguments
@@ -368,6 +471,8 @@ impl RecordingSaver {
 
         // Give time for final chunks
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+
+        self.finish_system_track().await;
 
         // Check if incremental saver exists (indicates auto_save was enabled)
         let should_save_audio = self.incremental_saver.is_some();
@@ -532,5 +637,117 @@ mod segment_order_tests {
 
         let texts: Vec<_> = saver.get_transcript_segments().into_iter().map(|s| s.text).collect();
         assert_eq!(texts, ["long", "short updated", "later"]);
+    }
+}
+
+#[cfg(test)]
+mod system_track_tests {
+    use super::*;
+
+    fn saver_in(folder: &std::path::Path, auto_save: bool) -> RecordingSaver {
+        let mut saver = RecordingSaver::new();
+        saver.meeting_folder = Some(folder.to_path_buf());
+        if auto_save {
+            std::fs::create_dir_all(folder.join(".checkpoints")).unwrap();
+            let audio = IncrementalAudioSaver::new(folder.to_path_buf(), 48000).unwrap();
+            saver.incremental_saver = Some(Arc::new(AsyncMutex::new(audio)));
+        }
+        saver
+    }
+
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    /// Checks the header against the file and returns the samples.
+    fn read_track(folder: &std::path::Path) -> Vec<i16> {
+        let bytes = std::fs::read(folder.join(SYSTEM_TRACK_FILE)).unwrap();
+        assert_eq!((&bytes[..4], &bytes[8..16], &bytes[36..40]), (&b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..]));
+        assert_eq!(u32_at(&bytes, 4) as usize, bytes.len() - 8);
+        assert_eq!(u32_at(&bytes, 40) as usize, bytes.len() - 44);
+        assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1, "PCM");
+        assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 1, "mono");
+        assert_eq!(u32_at(&bytes, 24), 16_000);
+        assert_eq!(u32_at(&bytes, 28), 32_000);
+        assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 16);
+        bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
+    }
+
+    #[tokio::test]
+    async fn system_track_written_and_finalized() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut saver = saver_in(folder.path(), true);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        saver.start_system_track(receiver);
+        // 2.4 s in the pipeline's 600 ms windows.
+        for _ in 0..4 {
+            sender.send(vec![0.5; 9_600]).unwrap();
+        }
+        drop(sender);
+        saver.finish_system_track().await;
+
+        let samples = read_track(folder.path());
+        assert!((samples.len() as f64 / 16_000.0 - 2.4).abs() < 0.05);
+        assert!(samples.iter().all(|&s| s == 16_383));
+    }
+
+    #[tokio::test]
+    async fn system_track_is_readable_while_still_recording() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut saver = saver_in(folder.path(), true);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        saver.start_system_track(receiver);
+        sender.send(vec![0.0; 9_600]).unwrap();
+        let path = folder.path().join(SYSTEM_TRACK_FILE);
+        for _ in 0..200 {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            if bytes.len() > 44 && u32_at(&bytes, 40) == 19_200 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(read_track(folder.path()).len(), 9_600);
+        drop(sender);
+        saver.finish_system_track().await;
+    }
+
+    #[tokio::test]
+    async fn no_system_track_without_auto_save() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut saver = saver_in(folder.path(), false);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        saver.start_system_track(receiver);
+        assert!(sender.send(vec![0.5; 160]).is_err());
+        saver.finish_system_track().await;
+        assert!(!folder.path().join(SYSTEM_TRACK_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn unwritable_system_track_is_given_up_quietly() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(folder.path().join(SYSTEM_TRACK_FILE)).unwrap();
+        let mut saver = saver_in(folder.path(), true);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        saver.start_system_track(receiver);
+        saver.finish_system_track().await;
+        assert!(sender.send(vec![0.5; 160]).is_err());
+    }
+
+    #[tokio::test]
+    async fn recovery_repairs_a_track_cut_off_by_a_crash() {
+        let folder = tempfile::tempdir().unwrap();
+        // The header lags the data, and the last sample is half written.
+        let mut bytes = wav_header(4).to_vec();
+        bytes.extend([1, 0, 2, 0, 3, 0, 4]);
+        std::fs::write(folder.path().join(SYSTEM_TRACK_FILE), bytes).unwrap();
+
+        super::super::incremental_saver::recover_audio_from_checkpoints(
+            folder.path().to_string_lossy().into_owned(),
+            48000,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(read_track(folder.path()), [1, 2, 3]);
     }
 }
