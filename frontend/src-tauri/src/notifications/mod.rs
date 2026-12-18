@@ -4,6 +4,8 @@ pub mod system;
 pub mod settings;
 pub mod commands;
 pub mod manager;
+#[cfg(target_os = "macos")]
+pub mod actionable_macos;
 
 // Re-export main types for easy access
 pub use types::{

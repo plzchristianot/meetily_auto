@@ -315,6 +315,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             audio_start_time: update.audio_start_time,
             audio_end_time: update.audio_end_time,
             duration: update.duration,
+            speaker: update.speaker,
           };
 
           // Add to buffer
@@ -383,6 +384,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             audio_start_time: segment.audio_start_time,
             audio_end_time: segment.audio_end_time,
             duration: segment.duration,
+            speaker: segment.speaker,
           }));
 
           setTranscripts(formattedTranscripts);
@@ -424,6 +426,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       audio_start_time: update.audio_start_time,
       audio_end_time: update.audio_end_time,
       duration: update.duration,
+      speaker: update.speaker,
     };
 
     setTranscripts(prev => {
@@ -438,9 +441,11 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         return prev;
       }
 
-      // Add new transcript and sort by sequence_id to maintain order
+      // Add new transcript and keep chronological order
       const updated = [...prev, newTranscript];
-      const sorted = updated.sort((a, b) => (a.sequence_id || 0) - (b.sequence_id || 0));
+      const sorted = updated.sort((a, b) =>
+        (a.audio_start_time ?? 0) - (b.audio_start_time ?? 0) || (a.sequence_id || 0) - (b.sequence_id || 0)
+      );
 
       console.log('✅ Added new transcript. New count:', sorted.length);
       console.log('📝 Latest transcript:', {

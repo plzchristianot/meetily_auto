@@ -47,8 +47,8 @@ impl TranscriptsRepository {
         for segment in transcripts {
             let transcript_id = format!("transcript-{}", Uuid::new_v4());
             let result = sqlx::query(
-                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
             )
             .bind(&transcript_id)
             .bind(&meeting_id)
@@ -57,6 +57,7 @@ impl TranscriptsRepository {
             .bind(segment.audio_start_time)
             .bind(segment.audio_end_time)
             .bind(segment.duration)
+            .bind(&segment.speaker)
             .execute(&mut *transaction)
             .await;
 
@@ -139,5 +140,63 @@ impl TranscriptsRepository {
             }
             None => transcript.chars().take(200).collect(), // Fallback to the start of the transcript
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::repositories::meeting::MeetingsRepository;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn saves_and_reads_speaker() {
+        // A single connection, so every query sees the same in-memory database
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        let segments = vec![
+            TranscriptSegment {
+                id: "s-1".to_string(),
+                text: "first".to_string(),
+                timestamp: "10:00:00".to_string(),
+                audio_start_time: Some(0.0),
+                audio_end_time: Some(1.0),
+                duration: Some(1.0),
+                speaker: Some("Yo".to_string()),
+            },
+            // Payload from before the field existed
+            serde_json::from_value(serde_json::json!({
+                "id": "s-2",
+                "text": "second",
+                "timestamp": "10:00:01",
+                "audio_start_time": 2.0
+            }))
+            .unwrap(),
+        ];
+
+        let meeting_id = TranscriptsRepository::save_transcript(&pool, "Synthetic", &segments, None)
+            .await
+            .unwrap();
+
+        let (page, _) =
+            MeetingsRepository::get_meeting_transcripts_paginated(&pool, &meeting_id, 10, 0)
+                .await
+                .unwrap();
+        let speakers: Vec<_> = page.iter().map(|t| t.speaker.as_deref()).collect();
+        assert_eq!(speakers, vec![Some("Yo"), None]);
+
+        let details = MeetingsRepository::get_meeting(&pool, &meeting_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(details
+            .transcripts
+            .iter()
+            .any(|t| t.text == "first" && t.speaker.as_deref() == Some("Yo")));
     }
 }

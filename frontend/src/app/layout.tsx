@@ -122,8 +122,16 @@ export default function RootLayout({
       }
     });
 
+    // "Grabar" on a calendar reminder before setup is done: Rust starts nothing.
+    const unlistenCalendar = listen('calendar-start-needs-setup', () => {
+      toast.error("Please complete setup first", {
+        description: "You need to finish onboarding before you can start recording."
+      });
+    });
+
     return () => {
       unlisten.then(fn => fn());
+      unlistenCalendar.then(fn => fn());
     };
   }, [showOnboarding]);
 

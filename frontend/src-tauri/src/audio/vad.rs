@@ -28,6 +28,8 @@ pub struct ContinuousVadProcessor {
     in_speech: bool,
     processed_samples: usize,
     speech_start_sample: usize,
+    /// Silence longer than this guarantees Silero holds no open or pending utterance.
+    trim_after_silence: Duration,
     last_logged_state: bool,
     large_speech_buffer_warned: bool,
 }
@@ -82,6 +84,7 @@ impl ContinuousVadProcessor {
             in_speech: false,
             processed_samples: 0,
             speech_start_sample: 0,
+            trim_after_silence: Duration::from_millis(redemption_time_ms as u64 + 1000),
             last_logged_state: false,
             large_speech_buffer_warned: false,
         })
@@ -116,7 +119,7 @@ impl ContinuousVadProcessor {
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
     /// Uses linear interpolation and basic low-pass filtering for better quality
-    fn resample_to_16k(&self, samples: &[f32]) -> Result<Vec<f32>> {
+    pub(super) fn resample_to_16k(&self, samples: &[f32]) -> Result<Vec<f32>> {
         if self.sample_rate == 16000 {
             return Ok(samples.to_vec());
         }
@@ -305,6 +308,12 @@ impl ContinuousVadProcessor {
         }
 
         self.processed_samples += chunk.len();
+
+        // Silero keeps all audio since the last utterance, which is the whole
+        // meeting for a channel that stays quiet. Drop it, keeping the pre-speech pad.
+        if !self.in_speech && self.session.current_silence_duration() > self.trim_after_silence {
+            self.session.trim_start_silence();
+        }
         Ok(())
     }
 }
@@ -469,6 +478,17 @@ mod tests {
         }
 
         samples
+    }
+
+    #[test]
+    fn long_silence_does_not_grow_the_session_buffer() {
+        // Each live channel has its own VAD, and one of them can stay quiet all meeting.
+        let mut processor = ContinuousVadProcessor::new(16000, 500).unwrap();
+        for _ in 0..100 {
+            assert!(processor.process_audio(&[0.0; 9600]).unwrap().is_empty());
+        }
+        let retained = processor.session.session_audio_samples();
+        assert!(retained < 16000 * 3, "retained {retained} samples after 60 s of silence");
     }
 
     #[test]
