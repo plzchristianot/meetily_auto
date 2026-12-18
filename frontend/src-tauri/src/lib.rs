@@ -627,6 +627,10 @@ pub fn run() {
             };
             log::info!("Application setup complete");
 
+            // Notification clicks ("Grabar") start recordings; set up at launch
+            // so a click that launches or wakes the app is handled.
+            calendar::start_from_event::init(_app.handle());
+
             // Meeting reminders, if a Google account is connected
             tauri::async_runtime::spawn(calendar::scheduler::start_if_connected(
                 _app.handle().clone(),
@@ -961,6 +965,8 @@ pub fn run() {
             calendar::commands::calendar_connect,
             calendar::commands::calendar_disconnect,
             calendar::commands::calendar_status,
+            calendar::commands::calendar_test_reminder,
+            calendar::start_from_event::calendar_take_pending_start,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

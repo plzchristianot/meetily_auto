@@ -985,6 +985,7 @@ pub async fn api_save_transcript<R: Runtime>(
 
 
     let pool = state.db_manager.pool();
+    let saved_folder = folder_path.clone();
 
     // Now, call the repository with the correctly typed data.
     match TranscriptsRepository::save_transcript(
@@ -1000,6 +1001,14 @@ pub async fn api_save_transcript<R: Runtime>(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id
             );
+            // Recorded from a calendar reminder: link the event and attendees.
+            crate::calendar::start_from_event::attach_to_saved_meeting(
+                pool,
+                &meeting_id,
+                &meeting_title,
+                saved_folder.as_deref(),
+            )
+            .await;
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Transcript saved successfully",

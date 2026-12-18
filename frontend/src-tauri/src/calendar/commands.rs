@@ -51,3 +51,21 @@ pub async fn calendar_status<R: Runtime>(app: AppHandle<R>) -> CalendarStatus {
         email: tokens.filter(|_| connected).and_then(|t| t.email),
     }
 }
+
+/// Manual test: shows a reminder for a synthetic meeting starting in a minute.
+/// Returns whether the native notification was attempted (false when the app
+/// is not running from a bundle; then only the in-app event is sent).
+#[tauri::command]
+pub async fn calendar_test_reminder<R: Runtime>(app: AppHandle<R>) -> bool {
+    let start = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let event = super::model::CalendarEvent {
+        id: format!("meetily-test-{}", start.timestamp()),
+        calendar_id: "test".into(),
+        title: "Reunión de prueba".into(),
+        start,
+        end: start + chrono::Duration::minutes(30),
+        meeting_url: None,
+        attendees: vec![],
+    };
+    scheduler::deliver_reminder(&app, event)
+}

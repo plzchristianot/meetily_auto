@@ -357,11 +357,18 @@ struct Reminder {
     event: CalendarEvent,
 }
 
-/// The one place where a due reminder reaches the user.
-fn deliver_reminder<R: Runtime>(app: &AppHandle<R>, event: CalendarEvent) {
+/// The one place where a due reminder reaches the user: a native notification
+/// with "Grabar" where available, and always the in-app event. Returns whether
+/// the native notification was attempted.
+pub(crate) fn deliver_reminder<R: Runtime>(app: &AppHandle<R>, event: CalendarEvent) -> bool {
+    #[cfg(target_os = "macos")]
+    let native = crate::notifications::actionable_macos::show_meeting_reminder(&event);
+    #[cfg(not(target_os = "macos"))]
+    let native = false;
     if app.emit(REMINDER_EVENT, Reminder { event }).is_err() {
         log::warn!("Could not deliver a meeting reminder");
     }
+    native
 }
 
 async fn report_rejected<R: Runtime>(app: &AppHandle<R>) {
