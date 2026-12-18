@@ -4,7 +4,7 @@
  */
 export function SpeakerLabel({ speaker }: { speaker?: string }) {
   if (!speaker) return null;
-  const isRemote = speaker === 'Otros' || /^Hablante \d+$/.test(speaker);
+  const isRemote = speaker === 'Otros';
 
   return (
     <span data-speaker={speaker} className={`mr-2 font-semibold ${isRemote ? 'text-gray-500' : 'text-blue-600'}`}>

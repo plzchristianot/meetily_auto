@@ -1,6 +1,6 @@
 # Google Calendar + aviso para grabar + hablantes — Plan de implementación
 
-> **Alcance actual:** solo tareas 1–9. Lo relativo a diarización y perfiles de voz quedó cancelado.
+> **Alcance actual:** solo tareas 1–9 y 14 (la 14 reemplaza el origen de datos de Google por el Calendario de macOS). Lo relativo a diarización y perfiles de voz quedó cancelado.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

@@ -181,6 +181,14 @@ impl Schedule {
         self.stale = self.retry;
     }
 
+    /// Takes in a poll of `polled` calendars, unless the selection changed
+    /// while it was running.
+    fn finish_poll_of(&mut self, polled: &[String], selected: &[String], result: Poll) {
+        if polled == selected {
+            self.finish_poll(result);
+        }
+    }
+
     /// The reminders to deliver now. Each one is returned only once.
     fn take_due(&mut self, now: DateTime<Utc>, settings: &CalendarSettings) -> Vec<CalendarEvent> {
         self.notified.retain(|_, end| *end > now);
@@ -204,11 +212,12 @@ impl Schedule {
     }
 }
 
-async fn poll_calendars(calendar_ids: Vec<String>) -> Poll {
+/// Returns the calendars asked for along with what was found.
+async fn poll_calendars(calendar_ids: Vec<String>) -> (Vec<String>, Poll) {
     let now = Utc::now();
-    let listing =
-        eventkit::upcoming_events(calendar_ids, now, now + Duration::hours(HORIZON_HOURS)).await;
-    poll_result(listing)
+    let until = now + Duration::hours(HORIZON_HOURS);
+    let listing = eventkit::upcoming_events(calendar_ids.clone(), now, until).await;
+    (calendar_ids, poll_result(listing))
 }
 
 #[derive(Clone, Serialize)]
@@ -252,16 +261,18 @@ async fn run<R: Runtime>(app: AppHandle<R>) {
                 None
             }
             _ = WAKE.notified() => None,
-            Some(result) = polls.join_next() => Some(result.unwrap_or(Poll::Failed)),
+            Some(result) = polls.join_next() => Some(result),
         };
-        if let Some(result) = finished {
-            schedule.finish_poll(result);
-        }
         if REFRESH.swap(false, Ordering::SeqCst) {
             schedule.poll_soon();
         }
 
         let settings = settings::load(&app);
+        if let Some(result) = finished {
+            let (polled, result) =
+                result.unwrap_or_else(|_| (settings.calendar_ids.clone(), Poll::Failed));
+            schedule.finish_poll_of(&polled, &settings.calendar_ids, result);
+        }
         if !settings.enabled {
             polls = JoinSet::new();
             schedule.forget_events();
@@ -492,6 +503,19 @@ mod tests {
             Tick::Poll
         );
         assert!(schedule.events.is_empty());
+    }
+
+    #[test]
+    fn a_poll_of_an_old_selection_is_dropped() {
+        let old = vec!["primary".to_string()];
+        let new = vec!["team".to_string()];
+        let mut schedule = Schedule::default();
+        schedule.tick(now(), &old, true);
+        schedule.tick(now(), &new, false);
+        schedule.finish_poll_of(&old, &new, Poll::Listed(vec![event("a", 60)]));
+        assert!(schedule.take_due(now(), &settings()).is_empty());
+        schedule.finish_poll_of(&new, &new, Poll::Listed(vec![event("b", 60)]));
+        assert_eq!(schedule.take_due(now(), &settings()).len(), 1);
     }
 
     #[test]

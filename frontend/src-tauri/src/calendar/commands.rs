@@ -1,5 +1,7 @@
 //! Tauri commands for the macOS calendar access and the reminder preferences.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
 
@@ -12,11 +14,22 @@ pub struct CalendarStatus {
     pub permission: Permission,
 }
 
+/// Whether the last status check found access, to notice it being granted
+/// from System Settings.
+static GRANTED: AtomicBool = AtomicBool::new(false);
+
+fn newly_granted(was_granted: &AtomicBool, permission: Permission) -> bool {
+    let granted = permission == Permission::Granted;
+    !was_granted.swap(granted, Ordering::SeqCst) && granted
+}
+
 #[tauri::command]
 pub async fn calendar_status() -> CalendarStatus {
-    CalendarStatus {
-        permission: eventkit::permission().await,
+    let permission = eventkit::permission().await;
+    if newly_granted(&GRANTED, permission) {
+        scheduler::refresh();
     }
+    CalendarStatus { permission }
 }
 
 /// Shows the system prompt (only from the Settings button) and resolves with
@@ -69,4 +82,19 @@ pub async fn calendar_test_reminder<R: Runtime>(app: AppHandle<R>) -> bool {
         attendees: vec![],
     };
     scheduler::deliver_reminder(&app, event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_change_to_granted_counts() {
+        let was = AtomicBool::new(false);
+        assert!(!newly_granted(&was, Permission::Denied));
+        assert!(newly_granted(&was, Permission::Granted));
+        assert!(!newly_granted(&was, Permission::Granted));
+        assert!(!newly_granted(&was, Permission::Denied));
+        assert!(newly_granted(&was, Permission::Granted));
+    }
 }

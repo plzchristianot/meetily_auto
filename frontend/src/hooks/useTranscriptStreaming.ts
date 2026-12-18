@@ -96,15 +96,17 @@ export function useTranscriptStreaming(
         }
       }, INTERVAL_MS);
     }
-
-    // Cleanup on unmount or when dependencies change
-    return () => {
-      if (streamingIntervalRef.current) {
-        clearInterval(streamingIntervalRef.current);
-        streamingIntervalRef.current = null;
-      }
-    };
   }, [segments, isRecording, enableStreaming]);
+
+  // Only unmount stops the animation: `segments` also changes when an earlier
+  // segment is inserted, and the line being typed must still finish.
+  useEffect(() => () => {
+    if (streamingIntervalRef.current) {
+      clearInterval(streamingIntervalRef.current);
+      streamingIntervalRef.current = null;
+    }
+    lastSegmentIdRef.current = null;
+  }, []);
 
   /**
    * Get the display text for a segment, with streaming effect if applicable
