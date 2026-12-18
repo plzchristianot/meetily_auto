@@ -236,7 +236,6 @@ impl RecordingManager {
         // Set up transcription channel
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel::<AudioChunk>();
         let (recording_sender, recording_receiver) = mpsc::unbounded_channel::<AudioChunk>();
-        let (system_track_sender, system_track_receiver) = mpsc::unbounded_channel();
 
         // Start recording state first
         self.state.start_recording()?;
@@ -268,7 +267,6 @@ impl RecordingManager {
             0, // Ignored - using dynamic sizing internally
             48000, // 48kHz sample rate
             Some(recording_sender), // CRITICAL: Pass recording sender to receive pre-mixed audio
-            auto_save.then_some(system_track_sender),
             mic_name,
             mic_kind,
             sys_name,
@@ -279,7 +277,6 @@ impl RecordingManager {
         }
 
         self.recording_saver.start_accumulation(auto_save, recording_receiver);
-        self.recording_saver.start_system_track(system_track_receiver);
         self.recording_saver.set_device_info(
             microphone_device.as_ref().map(|d| d.name.clone()),
             system_device.as_ref().map(|d| d.name.clone())

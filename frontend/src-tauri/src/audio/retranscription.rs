@@ -3,7 +3,7 @@
 use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::get_speech_chunks_with_progress;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
-use super::constants::{AUDIO_EXTENSIONS, SYSTEM_TRACK_FILE};
+use super::constants::AUDIO_EXTENSIONS;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
@@ -157,10 +157,6 @@ fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
             let path = entry.path();
-            // The system audio alone would replace the transcript with half of it.
-            if entry.file_name() == SYSTEM_TRACK_FILE {
-                continue;
-            }
             if let Some(ext) = path.extension() {
                 let ext = ext.to_string_lossy().to_lowercase();
                 if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
@@ -939,16 +935,6 @@ mod tests {
     fn test_vad_redemption_time_constant() {
         // Batch processing uses 2000ms to bridge natural pauses in full-file VAD
         assert_eq!(VAD_REDEMPTION_TIME_MS, 2000);
-    }
-
-    #[test]
-    fn find_audio_file_never_picks_the_system_track() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("system_16k.wav"), b"fake").unwrap();
-        assert!(find_audio_file(dir.path()).is_err());
-        std::fs::write(dir.path().join("my_recording.flac"), b"fake").unwrap();
-        let found = find_audio_file(dir.path()).unwrap();
-        assert_eq!(found.file_name().unwrap(), "my_recording.flac");
     }
 
     #[test]
