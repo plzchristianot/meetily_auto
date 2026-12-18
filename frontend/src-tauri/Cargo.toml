@@ -137,6 +137,10 @@ bytes = { version = "1.9.0", features = ["serde"] }
 esaxx-rs = "0.1.10"
 symphonia = { version = "0.5.4", features = ["aac", "isomp4", "mp3", "flac", "ogg", "vorbis", "pcm", "wav", "opt-simd"] }
 rand = "0.8.5"
+
+# Google OAuth (PKCE)
+sha2 = "0.10"
+base64 = "0.22"
 rayon = "1.10"
 rubato = "0.15.0"
 ringbuf = "0.4.8"
@@ -170,6 +174,8 @@ time = { version = "0.3", features = ["formatting"] }
 reqwest = { version = "0.11", features = ["multipart", "json"] }
 core-graphics = "0.23"
 cidre = { git = "https://github.com/yury/cidre", rev = "a9587fa", features = ["av"] }
+# OAuth tokens live in the Keychain; without "apple-native" keyring uses a mock store
+keyring = { version = "3", features = ["apple-native"] }
 dasp = "0.11.0"
 futures-channel = "0.3.31"
 

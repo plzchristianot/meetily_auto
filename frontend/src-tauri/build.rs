@@ -4,6 +4,10 @@ mod ffmpeg;
 mod onnxruntime;
 
 fn main() {
+    // Read with option_env! in src/calendar/oauth.rs
+    println!("cargo:rerun-if-env-changed=GOOGLE_CLIENT_ID");
+    println!("cargo:rerun-if-env-changed=GOOGLE_CLIENT_SECRET");
+
     // GPU Acceleration Detection and Build Guidance
     detect_and_report_gpu_capabilities();
 

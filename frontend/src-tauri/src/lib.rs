@@ -39,6 +39,7 @@ pub(crate) use perf_trace;
 pub mod analytics;
 pub mod api;
 pub mod audio;
+pub mod calendar;
 pub mod config;
 pub mod console_utils;
 pub mod database;
@@ -951,6 +952,10 @@ pub fn run() {
             audio::import::start_import_audio_command,
             audio::import::cancel_import_command,
             audio::import::is_import_in_progress_command,
+            // Google Calendar commands
+            calendar::commands::calendar_connect,
+            calendar::commands::calendar_disconnect,
+            calendar::commands::calendar_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
