@@ -1,0 +1,159 @@
+{
+  "kind": "calendar#events",
+  "items": [
+    {
+      "id": "meet",
+      "status": "confirmed",
+      "summary": "Evento sintético meet",
+      "start": {
+        "dateTime": "2030-01-15T10:00:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "end": {
+        "dateTime": "2030-01-15T10:30:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "hangoutLink": "https://meet.google.com/aaa-bbbb-ccc",
+      "conferenceData": {
+        "entryPoints": [
+          {
+            "entryPointType": "video",
+            "uri": "https://video.example.com/ignored"
+          }
+        ]
+      },
+      "attendees": [
+        {
+          "email": "yo@example.com",
+          "self": true,
+          "responseStatus": "accepted"
+        },
+        {
+          "email": "ana@example.com",
+          "displayName": "Ana Prueba",
+          "responseStatus": "declined"
+        },
+        {
+          "email": "beto@example.com"
+        },
+        {
+          "email": "sala@resource.calendar.example.com",
+          "displayName": "Sala 1",
+          "resource": true
+        }
+      ]
+    },
+    {
+      "id": "conference",
+      "status": "confirmed",
+      "summary": "Evento sintético conference",
+      "start": {
+        "dateTime": "2030-01-15T10:00:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "end": {
+        "dateTime": "2030-01-15T10:30:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "conferenceData": {
+        "entryPoints": [
+          {
+            "entryPointType": "phone",
+            "uri": "tel:+1-000-000-0000"
+          },
+          {
+            "entryPointType": "video",
+            "uri": "https://video.example.com/sala"
+          }
+        ]
+      },
+      "location": "https://zoom.us/j/999"
+    },
+    {
+      "id": "zoom",
+      "status": "confirmed",
+      "summary": "Evento sintético zoom",
+      "start": {
+        "dateTime": "2030-01-15T10:00:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "end": {
+        "dateTime": "2030-01-15T10:30:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "location": "Sala virtual: https://acme.zoom.us/j/123456789?pwd=abc."
+    },
+    {
+      "id": "teams",
+      "status": "confirmed",
+      "summary": "Evento sintético teams",
+      "start": {
+        "dateTime": "2030-01-15T10:00:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "end": {
+        "dateTime": "2030-01-15T10:30:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "description": "<p>Unirse: <a href=\"https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0?context=%7b%7d&amp;anon=true\">aquí</a></p>"
+    },
+    {
+      "id": "no-link",
+      "status": "confirmed",
+      "start": {
+        "dateTime": "2030-01-15T10:00:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "end": {
+        "dateTime": "2030-01-15T10:30:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "location": "https://evilzoom.us/j/1",
+      "description": "Ver https://example.com/?u=zoom.us/j/1"
+    },
+    {
+      "id": "all-day",
+      "status": "confirmed",
+      "summary": "Evento sintético all-day",
+      "start": {
+        "date": "2030-01-15"
+      },
+      "end": {
+        "date": "2030-01-16"
+      }
+    },
+    {
+      "id": "cancelled",
+      "status": "cancelled",
+      "summary": "Evento sintético cancelled",
+      "start": {
+        "dateTime": "2030-01-15T10:00:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "end": {
+        "dateTime": "2030-01-15T10:30:00-05:00",
+        "timeZone": "America/Bogota"
+      }
+    },
+    {
+      "id": "declined",
+      "status": "confirmed",
+      "summary": "Evento sintético declined",
+      "start": {
+        "dateTime": "2030-01-15T10:00:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "end": {
+        "dateTime": "2030-01-15T10:30:00-05:00",
+        "timeZone": "America/Bogota"
+      },
+      "attendees": [
+        {
+          "email": "yo@example.com",
+          "self": true,
+          "responseStatus": "declined"
+        }
+      ]
+    }
+  ]
+}

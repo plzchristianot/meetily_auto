@@ -5,7 +5,7 @@ use tauri::{AppHandle, Runtime};
 
 use super::oauth;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct CalendarStatus {
     pub connected: bool,
     pub email: Option<String>,

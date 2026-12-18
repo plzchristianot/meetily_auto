@@ -8,13 +8,14 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::{rngs::OsRng, RngCore};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Emitter, Runtime};
 use tauri_plugin_store::StoreExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
 
+use super::commands::CalendarStatus;
 use super::token_store::{KeychainStore, TokenStore, Tokens};
 
 const AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -26,6 +27,8 @@ const SCOPES: &str = "openid email profile https://www.googleapis.com/auth/calen
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const STATUS_CHANGED_EVENT: &str = "calendar-status-changed";
 const REFRESH_MARGIN_SECS: i64 = 60;
 
 /// Serializes every read-modify-write of the stored tokens, so a refresh that is
@@ -135,10 +138,21 @@ pub fn parse_callback(query: &str, expected_state: &str) -> Result<String, OAuth
         .ok_or(OAuthError::MissingCode)
 }
 
+/// Seam so tests can make `accept()` fail.
+trait Accept {
+    async fn accept_stream(&mut self) -> std::io::Result<TcpStream>;
+}
+
+impl Accept for TcpListener {
+    async fn accept_stream(&mut self) -> std::io::Result<TcpStream> {
+        self.accept().await.map(|(stream, _)| stream)
+    }
+}
+
 /// Waits for the one redirect that carries our `state`. Anything else (favicon,
 /// browser preconnects, forged requests) is answered or dropped and ignored.
 async fn wait_for_callback(
-    listener: TcpListener,
+    mut listener: impl Accept,
     state: &str,
     timeout: Duration,
 ) -> Result<String, OAuthError> {
@@ -148,9 +162,17 @@ async fn wait_for_callback(
     let serve = async {
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted.map_err(|_| OAuthError::Browser)?;
-                    connections.spawn(answer(stream, state.to_owned(), tx.clone()));
+                accepted = listener.accept_stream() => {
+                    match accepted {
+                        Ok(stream) => {
+                            connections.spawn(answer(stream, state.to_owned(), tx.clone()));
+                        }
+                        Err(e) => {
+                            log::warn!("Sign-in listener could not accept a connection: {e}");
+                            // Do not spin if the error persists.
+                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                        }
+                    }
                 }
                 Some(result) = rx.recv() => return result,
             }
@@ -370,16 +392,44 @@ where
             Ok(access_token)
         }
         Err(OAuthError::Revoked) => {
-            with_store(&store, |s| s.clear()).await?;
+            // The sign-in is dead even if the Keychain refuses to forget it.
+            let _ = with_store(&store, |s| s.clear()).await;
             Err(OAuthError::Revoked)
         }
         Err(e) => Err(e),
     }
 }
 
-/// A usable access token, refreshed when less than 60 s remain.
-pub async fn access_token<R: Runtime>(_app: &AppHandle<R>) -> Result<String, OAuthError> {
-    access_token_with(keychain(), now(), refresh).await
+async fn access_token_notifying<F, Fut>(
+    store: Arc<dyn TokenStore>,
+    now: i64,
+    refresh: F,
+    on_revoked: impl FnOnce(),
+) -> Result<String, OAuthError>
+where
+    F: FnOnce(Tokens) -> Fut,
+    Fut: Future<Output = Result<Tokens, OAuthError>>,
+{
+    let result = access_token_with(store, now, refresh).await;
+    if result == Err(OAuthError::Revoked) {
+        on_revoked();
+    }
+    result
+}
+
+/// A usable access token, refreshed when less than 60 s remain. Tells the UI
+/// when the refresh reports that the sign-in was revoked.
+pub async fn access_token<R: Runtime>(app: &AppHandle<R>) -> Result<String, OAuthError> {
+    access_token_notifying(keychain(), now(), refresh, || {
+        let status = CalendarStatus {
+            connected: false,
+            email: None,
+        };
+        if app.emit(STATUS_CHANGED_EVENT, status).is_err() {
+            log::warn!("Could not report the calendar disconnection");
+        }
+    })
+    .await
 }
 
 #[derive(Default, Deserialize)]
@@ -571,6 +621,76 @@ mod tests {
             wait_for_callback(listener, "st", Duration::from_millis(20)).await,
             Err(OAuthError::Timeout)
         );
+    }
+
+    struct FailsOnce(TcpListener, bool);
+
+    impl Accept for FailsOnce {
+        async fn accept_stream(&mut self) -> std::io::Result<TcpStream> {
+            if !std::mem::replace(&mut self.1, true) {
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            self.0.accept_stream().await
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_survives_an_accept_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let waiting = tokio::spawn(async move {
+            wait_for_callback(FailsOnce(listener, false), "st", Duration::from_secs(5)).await
+        });
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        // The write or read may fail if the listener gave up, which the assert reports.
+        let _ = stream
+            .write_all(b"GET /?state=st&code=real HTTP/1.1\r\n\r\n")
+            .await;
+        assert_eq!(waiting.await.unwrap(), Ok("real".into()));
+    }
+
+    struct ClearFails(MemoryStore);
+
+    impl TokenStore for ClearFails {
+        fn save(&self, tokens: &Tokens) -> Result<(), OAuthError> {
+            self.0.save(tokens)
+        }
+
+        fn load(&self) -> Result<Option<Tokens>, OAuthError> {
+            self.0.load()
+        }
+
+        fn clear(&self) -> Result<(), OAuthError> {
+            Err(OAuthError::Storage)
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_is_reported_even_if_clearing_fails() {
+        let store = ClearFails(MemoryStore::default());
+        store.save(&stored(0).load().unwrap().unwrap()).unwrap();
+        let result = access_token_with(Arc::new(store), 1_000, |_| async {
+            Err(OAuthError::Revoked)
+        })
+        .await;
+        assert_eq!(result, Err(OAuthError::Revoked));
+    }
+
+    #[tokio::test]
+    async fn only_revocation_notifies_disconnection() {
+        for (error, expected) in [(OAuthError::Revoked, 1), (OAuthError::Network, 0)] {
+            let mut notified = 0;
+            let result = access_token_notifying(
+                stored(0),
+                1_000,
+                |_| async move { Err(error) },
+                || notified += 1,
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(notified, expected);
+        }
     }
 
     fn stored(expires_at: i64) -> Arc<MemoryStore> {
