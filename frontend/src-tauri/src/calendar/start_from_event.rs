@@ -19,13 +19,17 @@ use std::{
 };
 
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::mpsc;
 
 use super::model::{Attendee, CalendarEvent};
 
 /// How long a click may wait for the home page to start the recording.
 const START_TIMEOUT: Duration = Duration::from_secs(180);
+/// Recordings whose meeting is not saved yet that keep their event. The
+/// frontend saves within about a minute of stopping; these are generous.
+const MAX_BOUND: usize = 4;
+const BOUND_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Constant script: never put event data in here. On the home page it asks the
 /// mounted page to start; elsewhere it opens the home page, which asks on mount.
@@ -33,12 +37,18 @@ const REQUEST_START_JS: &str = "if (window.location.pathname === '/') { \
      window.dispatchEvent(new CustomEvent('calendar-start-requested')); \
      } else { window.location.assign('/'); }";
 
+/// The layout shows the same "complete setup first" toast as for the tray.
+const SETUP_REQUIRED_EVENT: &str = "calendar-start-needs-setup";
+
 static SLOT: Mutex<Slot> = Mutex::new(Slot::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartOutcome {
     Started,
+    /// A recording is running or being started; only the window was raised.
     AlreadyRecording,
+    /// Onboarding is not finished; nothing will start.
+    SetupRequired,
 }
 
 /// What the user chose on a reminder notification.
@@ -84,6 +94,7 @@ struct Waiting {
 struct Bound {
     context: CalendarContext,
     folder: Option<String>,
+    at: Instant,
 }
 
 /// A click waiting for its recording, and the recording that already has its
@@ -92,14 +103,15 @@ struct Bound {
 #[derive(Debug)]
 struct Slot {
     waiting: Option<Waiting>,
-    bound: Option<Bound>,
+    /// Newest last.
+    bound: Vec<Bound>,
 }
 
 impl Slot {
     const fn new() -> Self {
         Self {
             waiting: None,
-            bound: None,
+            bound: Vec::new(),
         }
     }
 
@@ -126,36 +138,46 @@ impl Slot {
         Some(waiting.context.title.clone())
     }
 
+    /// Whether a click is already being started by the home page.
+    fn starting(&self, now: Instant) -> bool {
+        self.waiting.as_ref().is_some_and(|w| {
+            matches!(w.phase, Phase::Armed) && now.duration_since(w.at) < START_TIMEOUT
+        })
+    }
+
     /// Every recording start goes through here: only the one the home page
-    /// started for the click keeps the event; anything older is dropped.
+    /// started for the click takes the waiting event. Earlier recordings keep
+    /// theirs while their meeting may still be saved, except those without a
+    /// folder: those are matched by title only, so a new start drops them.
     fn recording_started(&mut self, meeting_name: &str, folder: Option<String>, now: Instant) {
-        self.bound = self
-            .waiting
-            .take()
-            .filter(|w| {
-                matches!(w.phase, Phase::Armed)
-                    && w.context.title == meeting_name
-                    && now.duration_since(w.at) < START_TIMEOUT
-            })
-            .map(|w| Bound {
+        self.bound
+            .retain(|b| b.folder.is_some() && now.duration_since(b.at) < BOUND_MAX_AGE);
+        let started = self.waiting.take().filter(|w| {
+            matches!(w.phase, Phase::Armed)
+                && w.context.title == meeting_name
+                && now.duration_since(w.at) < START_TIMEOUT
+        });
+        if let Some(w) = started {
+            self.bound.push(Bound {
                 context: w.context,
                 folder,
+                at: now,
             });
+            if self.bound.len() > MAX_BOUND {
+                self.bound.remove(0);
+            }
+        }
     }
 
     /// The event for a meeting being saved, if it is the bound recording's.
     /// Other saves (such as a recovered meeting) leave it in place.
     fn take_for_save(&mut self, title: &str, folder: Option<&str>) -> Option<CalendarContext> {
-        let bound = self.bound.as_ref()?;
-        let matches = match (bound.folder.as_deref(), folder) {
+        let index = self.bound.iter().position(|b| match (b.folder.as_deref(), folder) {
             (Some(bound), Some(folder)) => bound == folder,
-            (None, None) => bound.context.title == title,
+            (None, None) => b.context.title == title,
             _ => false,
-        };
-        if !matches {
-            return None;
-        }
-        self.bound.take().map(|b| b.context)
+        })?;
+        Some(self.bound.remove(index).context)
     }
 }
 
@@ -170,6 +192,10 @@ pub trait RecordingControl {
     fn bring_to_front(&self);
     /// Asks the home page to start a recording, the same way the tray does.
     fn request_start(&self) -> Result<(), String>;
+    /// Whether onboarding is finished, so the home page can record.
+    fn setup_complete(&self) -> impl Future<Output = bool> + Send;
+    /// Tells the user to finish setup first, as the tray does.
+    fn report_setup_required(&self);
 }
 
 struct AppControl<R: Runtime>(AppHandle<R>);
@@ -190,6 +216,21 @@ impl<R: Runtime> RecordingControl for AppControl<R> {
             .ok_or("The main window is not available")?;
         window.eval(REQUEST_START_JS).map_err(|e| e.to_string())
     }
+
+    fn setup_complete(&self) -> impl Future<Output = bool> + Send {
+        let app = self.0.clone();
+        async move {
+            crate::onboarding::load_onboarding_status(&app)
+                .await
+                .is_ok_and(|status| status.completed)
+        }
+    }
+
+    fn report_setup_required(&self) {
+        if self.0.emit(SETUP_REQUIRED_EVENT, ()).is_err() {
+            log::warn!("Could not ask the user to finish setup");
+        }
+    }
 }
 
 async fn start_with<C: RecordingControl>(
@@ -199,9 +240,15 @@ async fn start_with<C: RecordingControl>(
     now: Instant,
 ) -> Result<StartOutcome, String> {
     let lock = || slot.lock().unwrap_or_else(PoisonError::into_inner);
-    if control.is_recording().await {
+    if control.is_recording().await || lock().starting(now) {
         control.bring_to_front();
         return Ok(StartOutcome::AlreadyRecording);
+    }
+    if !control.setup_complete().await {
+        // Nothing is kept: the home page must not start it after onboarding.
+        control.bring_to_front();
+        control.report_setup_required();
+        return Ok(StartOutcome::SetupRequired);
     }
     lock().request(event.into(), now);
     control.bring_to_front();
@@ -289,6 +336,9 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
                 Ok(StartOutcome::AlreadyRecording) => {
                     log::info!("Reminder clicked while recording; not starting another")
                 }
+                Ok(StartOutcome::SetupRequired) => {
+                    log::info!("Reminder clicked before onboarding finished; not recording")
+                }
                 Err(e) => log::warn!("Could not start recording from a reminder: {e}"),
             }
         }
@@ -333,8 +383,10 @@ mod tests {
     #[derive(Default)]
     struct FakeRecorder {
         recording: AtomicBool,
+        in_onboarding: AtomicBool,
         fronted: AtomicUsize,
         start_requests: AtomicUsize,
+        setup_reports: AtomicUsize,
     }
 
     impl RecordingControl for FakeRecorder {
@@ -351,6 +403,49 @@ mod tests {
             self.start_requests.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+
+        fn setup_complete(&self) -> impl Future<Output = bool> + Send {
+            let done = !self.in_onboarding.load(Ordering::SeqCst);
+            async move { done }
+        }
+
+        fn report_setup_required(&self) {
+            self.setup_reports.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_click_while_starting_does_not_replace_the_first() {
+        let recorder = FakeRecorder::default();
+        let slot = Mutex::new(Slot::new());
+        let now = Instant::now();
+        start_with(&recorder, &slot, event(), now).await.unwrap();
+        assert!(slot.lock().unwrap().take_pending(now).is_some());
+        let mut other = event();
+        other.id = "evt-otro".into();
+        other.title = "Otra reunión".into();
+        let outcome = start_with(&recorder, &slot, other, now).await;
+        assert_eq!(outcome, Ok(StartOutcome::AlreadyRecording));
+        assert_eq!(recorder.start_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.fronted.load(Ordering::SeqCst), 2);
+        let mut slot = slot.into_inner().unwrap();
+        slot.recording_started("Reunión sintética", Some("/rec/a".into()), now);
+        let saved = slot.take_for_save("Reunión sintética", Some("/rec/a")).unwrap();
+        assert_eq!(saved.event_id, "evt-sintetico");
+    }
+
+    #[tokio::test]
+    async fn a_click_during_onboarding_never_starts_later() {
+        let recorder = FakeRecorder::default();
+        recorder.in_onboarding.store(true, Ordering::SeqCst);
+        let slot = Mutex::new(Slot::new());
+        let now = Instant::now();
+        let outcome = start_with(&recorder, &slot, event(), now).await;
+        assert_eq!(outcome, Ok(StartOutcome::SetupRequired));
+        assert_eq!(recorder.start_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(recorder.setup_reports.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.fronted.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.lock().unwrap().take_pending(now), None);
     }
 
     #[tokio::test]
@@ -425,10 +520,44 @@ mod tests {
         slot.request(event().into(), now);
         assert_eq!(slot.take_pending(later), None);
 
-        // The bound recording's meeting was never saved; the next start drops it.
-        let mut slot = bound(Some("/rec/d"));
-        slot.recording_started("Meeting 18_12_26", Some("/rec/e".into()), now);
-        assert_eq!(slot.take_for_save("Reunión sintética", Some("/rec/d")), None);
+        // Without a folder, a saved meeting is matched by title only: the next
+        // start drops it so a later meeting with that title cannot take it.
+        let mut slot = bound(None);
+        slot.recording_started("Meeting 18_12_26", None, now);
+        assert_eq!(slot.take_for_save("Reunión sintética", None), None);
+
+        // Folder-keyed events are capped and aged out.
+        let mut slot = Slot::new();
+        for i in 0..(MAX_BOUND + 2) {
+            slot.request(event().into(), now);
+            let title = slot.take_pending(now).unwrap();
+            slot.recording_started(&title, Some(format!("/rec/{i}")), now);
+        }
+        assert_eq!(slot.bound.len(), MAX_BOUND);
+        assert_eq!(slot.take_for_save("Reunión sintética", Some("/rec/0")), None);
+        slot.recording_started("Meeting", None, now + BOUND_MAX_AGE);
+        assert!(slot.bound.is_empty());
+    }
+
+    #[test]
+    fn starting_the_next_meeting_keeps_the_unsaved_one_event() {
+        let now = Instant::now();
+        let mut slot = bound(Some("/rec/a"));
+        let mut next = event();
+        next.id = "evt-b".into();
+        next.title = "Reunión B".into();
+        slot.request(next.into(), now);
+        let title = slot.take_pending(now).unwrap();
+        slot.recording_started(&title, Some("/rec/b".into()), now);
+        let a = slot.take_for_save("Reunión sintética", Some("/rec/a")).unwrap();
+        assert_eq!(a.event_id, "evt-sintetico");
+        let b = slot.take_for_save("Reunión B", Some("/rec/b")).unwrap();
+        assert_eq!(b.event_id, "evt-b");
+
+        // A manual start in between keeps a folder-keyed event too.
+        let mut slot = bound(Some("/rec/a"));
+        slot.recording_started("Meeting 17_12_26", Some("/rec/m".into()), now);
+        assert!(slot.take_for_save("Reunión sintética", Some("/rec/a")).is_some());
     }
 
     #[test]
