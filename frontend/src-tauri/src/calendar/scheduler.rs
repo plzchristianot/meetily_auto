@@ -30,6 +30,8 @@ const POLL_EVERY_SECS: i64 = 300;
 /// A longer pause between ticks means the Mac was asleep.
 const SLEEP_GAP_SECS: i64 = 60;
 const LATE_LIMIT_SECS: i64 = 300;
+/// Polls tried after a sleep before falling back to the cached listing.
+const TRIES_AFTER_SLEEP: u8 = 4;
 const HORIZON_HOURS: i64 = 24;
 const PRIMARY_CALENDAR: &str = "primary";
 const REMINDER_EVENT: &str = "calendar-reminder";
@@ -84,17 +86,27 @@ struct Schedule {
     notified: HashMap<String, DateTime<Utc>>,
     last_tick: Option<DateTime<Utc>>,
     last_poll: Option<(DateTime<Utc>, Vec<String>)>,
+    /// The listing predates a sleep: no reminders until a poll succeeds.
+    stale: bool,
+    failed_tries: u8,
+    /// Poll again on the next timer tick.
+    retry: bool,
 }
 
 impl Schedule {
-    /// Forgets deselected calendars and says whether it is time to poll.
-    fn tick(&mut self, now: DateTime<Utc>, calendar_ids: &[String]) -> Tick {
+    /// Forgets deselected calendars and says whether it is time to poll. `timer`
+    /// is false when something other than the 15 s tick woke the loop.
+    fn tick(&mut self, now: DateTime<Utc>, calendar_ids: &[String], timer: bool) -> Tick {
         let slept = self
             .last_tick
             .replace(now)
             .is_some_and(|last| now - last > Duration::seconds(SLEEP_GAP_SECS));
         self.events.retain(|id, _| calendar_ids.contains(id));
+        if slept {
+            (self.stale, self.failed_tries) = (true, 0);
+        }
         let due = slept
+            || (timer && self.retry)
             || self.last_poll.as_ref().is_none_or(|(at, ids)| {
                 ids != calendar_ids || now < *at || now - *at >= Duration::seconds(POLL_EVERY_SECS)
             });
@@ -102,6 +114,7 @@ impl Schedule {
             return Tick::Wait;
         }
         self.last_poll = Some((now, calendar_ids.to_vec()));
+        self.retry = false;
         if slept {
             Tick::PollAfterSleep
         } else {
@@ -113,6 +126,34 @@ impl Schedule {
     fn forget_events(&mut self) {
         self.events.clear();
         self.last_poll = None;
+        (self.stale, self.retry) = (false, false);
+    }
+
+    /// Takes in a poll. After a sleep, only a successful one (or running out of
+    /// tries) lets reminders through again.
+    fn finish_poll(&mut self, result: Poll) {
+        let succeeded = match result {
+            Poll::Listed(listings) => {
+                let any_listed = listings.iter().any(|(_, listing)| listing.is_ok());
+                self.apply(listings);
+                any_listed
+            }
+            Poll::NotConnected => {
+                self.events.clear();
+                true
+            }
+            // The account is rejected, which drops everything anyway.
+            Poll::Revoked | Poll::Forbidden => true,
+            Poll::Failed => false,
+        };
+        if !self.stale {
+            return;
+        }
+        if !succeeded {
+            self.failed_tries += 1;
+        }
+        self.retry = !succeeded && self.failed_tries < TRIES_AFTER_SLEEP;
+        self.stale = self.retry;
     }
 
     fn apply(&mut self, listings: Vec<(String, Result<Vec<CalendarEvent>, CalendarError>)>) {
@@ -189,10 +230,6 @@ impl Account {
         self.state == AccountState::Active
     }
 
-    fn rejected(&self) -> bool {
-        self.state == AccountState::Rejected
-    }
-
     fn connected(&mut self) {
         self.epoch += 1;
         self.state = AccountState::Active;
@@ -201,6 +238,11 @@ impl Account {
     fn disconnected(&mut self) {
         self.epoch += 1;
         self.state = AccountState::Disconnected;
+    }
+
+    /// Whether the UI should show the account as connected.
+    fn connected_status(&self, has_tokens: bool, signed_out: bool) -> bool {
+        has_tokens && !signed_out && self.active()
     }
 
     /// True only the first time, and only if the sign-in has not changed since.
@@ -230,9 +272,15 @@ pub fn account_disconnected() {
     WAKE.notify_one();
 }
 
-/// True once Google stopped accepting the stored sign-in.
-pub fn access_rejected() -> bool {
-    account().rejected()
+/// Stored tokens are not a connection if the user signed out or Google stopped
+/// accepting them.
+pub fn connected_status(has_tokens: bool, signed_out: bool) -> bool {
+    account().connected_status(has_tokens, signed_out)
+}
+
+/// The Keychain may still hold tokens the user asked to forget.
+fn may_schedule(has_tokens: bool, signed_out: bool) -> bool {
+    has_tokens && !signed_out
 }
 
 #[derive(Debug, PartialEq)]
@@ -341,11 +389,13 @@ async fn run<R: Runtime>(app: AppHandle<R>) {
     let mut polls = JoinSet::new();
     let mut epoch = account().epoch;
     let mut poll_again = false;
-    // After a sleep the listing is stale: wait for the new one before reminding.
-    let mut stale = false;
     loop {
+        let mut timer = false;
         let finished = tokio::select! {
-            _ = ticker.tick() => None,
+            _ = ticker.tick() => {
+                timer = true;
+                None
+            }
             _ = WAKE.notified() => None,
             Some(result) = polls.join_next() => Some(result.unwrap_or(Poll::Failed)),
         };
@@ -356,10 +406,7 @@ async fn run<R: Runtime>(app: AppHandle<R>) {
             polls = JoinSet::new();
             schedule.forget_events();
         } else if let Some(result) = finished {
-            stale = false;
             match result {
-                Poll::Listed(listings) => schedule.apply(listings),
-                Poll::NotConnected => schedule.events.clear(),
                 Poll::Revoked => {
                     // `oauth` has already told the UI.
                     account().reject(epoch);
@@ -371,30 +418,30 @@ async fn run<R: Runtime>(app: AppHandle<R>) {
                         report_rejected(&app).await;
                     }
                 }
-                Poll::Failed => {}
+                Poll::Listed(_) | Poll::NotConnected | Poll::Failed => {}
             }
+            schedule.finish_poll(result);
         }
 
         let settings = settings::load(&app);
         if !account().active() || !settings.enabled {
             polls = JoinSet::new();
             schedule.forget_events();
-            (poll_again, stale) = (false, false);
+            poll_again = false;
             continue;
         }
         let ids = calendar_ids(&settings);
-        let tick = schedule.tick(Utc::now(), &ids);
+        let tick = schedule.tick(Utc::now(), &ids, timer);
         if tick == Tick::PollAfterSleep {
             // Anything in flight started before the sleep.
             polls = JoinSet::new();
-            stale = true;
         }
         poll_again |= tick != Tick::Wait;
         if poll_again && polls.is_empty() {
             poll_again = false;
             polls.spawn(poll_google(app.clone(), ids));
         }
-        if stale {
+        if schedule.stale {
             continue;
         }
         for event in schedule.take_due(Utc::now(), &settings) {
@@ -415,7 +462,8 @@ pub fn spawn_scheduler<R: Runtime>(app: AppHandle<R>) {
 
 /// For app startup: without a stored sign-in there is nothing to schedule.
 pub async fn start_if_connected<R: Runtime>(app: AppHandle<R>) {
-    if oauth::stored_tokens().await.is_some() {
+    let signed_out = settings::signed_out(&app);
+    if may_schedule(oauth::stored_tokens().await.is_some(), signed_out) {
         spawn_scheduler(app);
     }
 }
@@ -568,21 +616,21 @@ mod tests {
         let mut schedule = Schedule::default();
         let ids = vec!["primary".to_string()];
         let mut at = now();
-        assert_eq!(schedule.tick(at, &ids), Tick::Poll);
+        assert_eq!(schedule.tick(at, &ids, true), Tick::Poll);
         for _ in 0..19 {
             at += Duration::seconds(15);
-            assert_eq!(schedule.tick(at, &ids), Tick::Wait);
+            assert_eq!(schedule.tick(at, &ids, true), Tick::Wait);
         }
         at += Duration::seconds(15);
-        assert_eq!(schedule.tick(at, &ids), Tick::Poll);
+        assert_eq!(schedule.tick(at, &ids, true), Tick::Poll);
         let other = vec!["team".to_string()];
-        assert_eq!(schedule.tick(at, &other), Tick::Poll);
+        assert_eq!(schedule.tick(at, &other, true), Tick::Poll);
     }
 
     #[test]
     fn deselected_calendars_are_forgotten() {
         let mut schedule = schedule_with(vec![event("a", 60)]);
-        schedule.tick(now(), &["team".to_string()]);
+        schedule.tick(now(), &["team".to_string()], true);
         assert!(schedule.events.is_empty());
     }
 
@@ -590,11 +638,11 @@ mod tests {
     fn a_gap_between_ticks_means_the_mac_slept() {
         let mut schedule = Schedule::default();
         let ids = vec!["primary".to_string()];
-        schedule.tick(now(), &ids);
+        schedule.tick(now(), &ids, true);
         let woke = now() + Duration::seconds(90);
-        assert_eq!(schedule.tick(woke, &ids), Tick::PollAfterSleep);
+        assert_eq!(schedule.tick(woke, &ids, true), Tick::PollAfterSleep);
         assert_eq!(
-            schedule.tick(woke + Duration::seconds(15), &ids),
+            schedule.tick(woke + Duration::seconds(15), &ids, true),
             Tick::Wait
         );
     }
@@ -605,12 +653,12 @@ mod tests {
         let epoch = account.epoch;
         assert!(account.reject(epoch));
         assert!(!account.reject(epoch), "only the first one is reported");
-        assert!(account.rejected() && !account.active());
+        assert!(account.state == AccountState::Rejected);
         account.connected();
-        assert!(account.active() && !account.rejected());
+        assert!(account.active());
         assert!(!account.reject(epoch), "a stale poll cannot sign out");
         account.disconnected();
-        assert!(!account.active() && !account.rejected());
+        assert!(account.state == AccountState::Disconnected);
     }
 
     /// Runs `poll` against scripted token and listing results.
@@ -682,5 +730,92 @@ mod tests {
         })
         .await;
         assert!(matches!(result, Poll::Listed(_)));
+    }
+
+    #[test]
+    fn a_sign_out_survives_a_restart() {
+        assert!(may_schedule(true, false));
+        assert!(!may_schedule(true, true));
+        assert!(!may_schedule(false, false));
+    }
+
+    #[test]
+    fn status_is_connected_only_for_a_usable_sign_in() {
+        let mut account = Account::default();
+        assert!(account.connected_status(true, false));
+        assert!(!account.connected_status(false, false));
+        assert!(!account.connected_status(true, true), "signed out earlier");
+        account.disconnected();
+        assert!(!account.connected_status(true, false));
+        account.connected();
+        account.reject(account.epoch);
+        assert!(!account.connected_status(true, false));
+    }
+
+    /// A schedule that just woke up, with a cached event that is due.
+    fn woken() -> (Schedule, Vec<String>, DateTime<Utc>) {
+        let ids = vec!["primary".to_string()];
+        let mut schedule = schedule_with(vec![event("a", 120)]);
+        schedule.tick(now() - Duration::seconds(600), &ids, true);
+        assert_eq!(schedule.tick(now(), &ids, true), Tick::PollAfterSleep);
+        (schedule, ids, now())
+    }
+
+    fn failure() -> Poll {
+        Poll::Listed(vec![("primary".into(), Err(CalendarError::Network))])
+    }
+
+    #[test]
+    fn a_failed_poll_after_sleep_is_retried_on_the_next_tick() {
+        for failed in [Poll::Failed, failure()] {
+            let (mut schedule, ids, mut at) = woken();
+            schedule.finish_poll(failed);
+            assert!(schedule.stale);
+            // Not right away, only when the timer fires again.
+            assert_eq!(schedule.tick(at, &ids, false), Tick::Wait);
+            at += Duration::seconds(15);
+            assert_eq!(schedule.tick(at, &ids, true), Tick::Poll);
+            assert!(schedule.stale);
+            schedule.finish_poll(Poll::Listed(vec![("primary".into(), Ok(vec![]))]));
+            assert!(!schedule.stale);
+            assert!(schedule
+                .take_due(at + Duration::seconds(60), &settings())
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn the_cache_is_used_after_four_failed_tries() {
+        let (mut schedule, ids, mut at) = woken();
+        for _ in 0..3 {
+            schedule.finish_poll(Poll::Failed);
+            assert!(schedule.stale);
+            at += Duration::seconds(15);
+            assert_eq!(schedule.tick(at, &ids, true), Tick::Poll);
+        }
+        schedule.finish_poll(Poll::Failed);
+        assert!(!schedule.stale);
+        assert_eq!(
+            schedule.tick(at + Duration::seconds(15), &ids, true),
+            Tick::Wait
+        );
+        assert_eq!(
+            schedule
+                .take_due(at + Duration::seconds(15), &settings())
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_failed_poll_without_sleep_waits_for_the_next_poll() {
+        let ids = vec!["primary".to_string()];
+        let mut schedule = Schedule::default();
+        schedule.tick(now(), &ids, true);
+        schedule.finish_poll(Poll::Failed);
+        assert_eq!(
+            schedule.tick(now() + Duration::seconds(15), &ids, true),
+            Tick::Wait
+        );
     }
 }

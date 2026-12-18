@@ -3,7 +3,7 @@
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
 
-use super::{oauth, scheduler};
+use super::{oauth, scheduler, settings};
 
 #[derive(Clone, Serialize)]
 pub struct CalendarStatus {
@@ -17,6 +17,7 @@ pub async fn calendar_connect<R: Runtime>(app: AppHandle<R>) -> Result<CalendarS
     match oauth::connect(&app).await {
         Ok(email) => {
             log::info!("Google Calendar connected");
+            settings::set_signed_out(&app, false);
             scheduler::account_connected();
             scheduler::spawn_scheduler(app.clone());
             Ok(CalendarStatus {
@@ -32,7 +33,9 @@ pub async fn calendar_connect<R: Runtime>(app: AppHandle<R>) -> Result<CalendarS
 }
 
 #[tauri::command]
-pub async fn calendar_disconnect() -> Result<(), String> {
+pub async fn calendar_disconnect<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    // Both first: they must hold even if the Keychain keeps the tokens.
+    settings::set_signed_out(&app, true);
     scheduler::account_disconnected();
     oauth::disconnect().await.map_err(|e| e.to_string())?;
     log::info!("Google Calendar disconnected");
@@ -40,11 +43,11 @@ pub async fn calendar_disconnect() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn calendar_status() -> CalendarStatus {
+pub async fn calendar_status<R: Runtime>(app: AppHandle<R>) -> CalendarStatus {
     let tokens = oauth::stored_tokens().await;
+    let connected = scheduler::connected_status(tokens.is_some(), settings::signed_out(&app));
     CalendarStatus {
-        // Stored tokens that Google no longer accepts are not a connection.
-        connected: tokens.is_some() && !scheduler::access_rejected(),
-        email: tokens.and_then(|t| t.email),
+        connected,
+        email: tokens.filter(|_| connected).and_then(|t| t.email),
     }
 }
