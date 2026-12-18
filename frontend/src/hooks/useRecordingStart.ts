@@ -209,8 +209,9 @@ export function useRecordingStart(
 
   // Shared by every automatic start (tray/sidebar navigation, direct sidebar
   // trigger, calendar reminder): same model checks, UI state and transcript reset
-  // as a manual start. `title` overrides the generated meeting title.
-  const startAutomatically = useCallback(async (source: string, title?: string) => {
+  // as a manual start. `title` overrides the generated meeting title. Resolves
+  // to false when no recording is running afterwards.
+  const startAutomatically = useCallback(async (source: string, title?: string): Promise<boolean> => {
     setIsAutoStarting(true);
 
     // Check the selected transcription model before starting.
@@ -233,7 +234,7 @@ export function useRecordingStart(
       }
       setStatus(RecordingStatus.IDLE);
       setIsAutoStarting(false);
-      return;
+      return false;
     }
 
     try {
@@ -260,12 +261,15 @@ export function useRecordingStart(
 
       // Show recording notification if enabled
       await showRecordingNotification();
+      return true;
     } catch (error) {
       console.error(`Failed to start recording automatically (${source}):`, error);
       const errorMsg = error instanceof Error ? error.message : String(error);
       if (errorMsg.includes('already in progress')) {
         // Benign race — another start won and is live; skip ERROR/alert.
         setStatus(RecordingStatus.RECORDING);
+        Analytics.trackButtonClick('start_recording_error', source);
+        return true;
       } else {
         const isRuntimeError = isTranscriptionRuntimeStartError(error);
         setStatus(RecordingStatus.ERROR, isRuntimeError
@@ -276,6 +280,7 @@ export function useRecordingStart(
         }
       }
       Analytics.trackButtonClick('start_recording_error', source);
+      return false;
     } finally {
       setIsAutoStarting(false);
     }
@@ -335,7 +340,13 @@ export function useRecordingStart(
     }
     if (!title) return;
     console.log('Starting recording from a calendar reminder');
-    await startAutomatically('calendar_reminder', title);
+    if (await startAutomatically('calendar_reminder', title)) return;
+    // Otherwise the taken event would make later clicks look already started.
+    try {
+      await invoke('calendar_cancel_pending_start', { title });
+    } catch (error) {
+      console.error('Failed to clear the pending calendar start:', error);
+    }
   }, [isRecording, isAutoStarting, startAutomatically]);
 
   const calendarCheckedRef = useRef(false);

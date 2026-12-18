@@ -965,8 +965,12 @@ pub fn run() {
             calendar::commands::calendar_connect,
             calendar::commands::calendar_disconnect,
             calendar::commands::calendar_status,
+            calendar::commands::calendar_list_calendars,
+            calendar::commands::calendar_get_settings,
+            calendar::commands::calendar_set_settings,
             calendar::commands::calendar_test_reminder,
             calendar::start_from_event::calendar_take_pending_start,
+            calendar::start_from_event::calendar_cancel_pending_start,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

@@ -138,6 +138,17 @@ impl Slot {
         Some(waiting.context.title.clone())
     }
 
+    /// The home page could not start the recording it took `title` for.
+    fn cancel_start(&mut self, title: &str) {
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|w| matches!(w.phase, Phase::Armed) && w.context.title == title)
+        {
+            self.waiting = None;
+        }
+    }
+
     /// Whether a click is already being started by the home page.
     fn starting(&self, now: Instant) -> bool {
         self.waiting.as_ref().is_some_and(|w| {
@@ -323,6 +334,12 @@ pub async fn save_calendar_context(
 #[tauri::command]
 pub async fn calendar_take_pending_start() -> Option<String> {
     slot().take_pending(Instant::now())
+}
+
+/// Frees later clicks when the start for a taken title failed.
+#[tauri::command]
+pub async fn calendar_cancel_pending_start(title: String) {
+    slot().cancel_start(&title);
 }
 
 /// Wires notification clicks to recording starts. Call once, from `setup`.
@@ -570,6 +587,23 @@ mod tests {
         let saved = slot.take_for_save("Reunión sintética", Some("/rec/a")).unwrap();
         assert_eq!(saved.event_id, "evt-sintetico");
         assert!(slot.take_pending(now).is_some(), "the new click still starts");
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_frees_the_next_click() {
+        let recorder = FakeRecorder::default();
+        let slot = Mutex::new(Slot::new());
+        let now = Instant::now();
+        start_with(&recorder, &slot, event(), now).await.unwrap();
+        let title = slot.lock().unwrap().take_pending(now).unwrap();
+        slot.lock().unwrap().cancel_start("Otra reunión");
+        assert!(slot.lock().unwrap().starting(now), "not this start");
+        slot.lock().unwrap().cancel_start(&title);
+        let outcome = start_with(&recorder, &slot, event(), now).await;
+        assert_eq!(outcome, Ok(StartOutcome::Started));
+        // A click nobody has taken yet is not a failed start.
+        slot.lock().unwrap().cancel_start(&title);
+        assert!(slot.lock().unwrap().take_pending(now).is_some());
     }
 
     #[tokio::test]

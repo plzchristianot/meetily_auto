@@ -16,6 +16,9 @@ const originals = await Promise.all(paths.map(async path => [path, { ...await im
 afterAll(() => { for (const [path, exports] of originals) mock.module(path, () => exports); });
 
 let pending: string | null = null;
+let modelReady = true;
+let startError: string | null = null;
+const cancelled: unknown[] = [];
 const started: Array<Record<string, unknown>> = [];
 const invoke = mock(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
   switch (command) {
@@ -26,8 +29,12 @@ const invoke = mock(async (command: string, args?: Record<string, unknown>): Pro
     }
     case 'api_get_transcript_config': return { provider: 'parakeet' };
     case 'parakeet_init': return null;
-    case 'parakeet_has_available_models': return true;
-    case 'start_recording_with_devices_and_meeting': started.push(args!); return null;
+    case 'parakeet_has_available_models': return modelReady;
+    case 'parakeet_get_available_models': return [];
+    case 'start_recording_with_devices_and_meeting':
+      if (startError) throw new Error(startError);
+      started.push(args!); return null;
+    case 'calendar_cancel_pending_start': cancelled.push(args!.title); return null;
     default: throw new Error(`Unexpected command: ${command}`);
   }
 });
@@ -68,6 +75,9 @@ beforeEach(() => {
   });
   started.length = 0;
   pending = null;
+  modelReady = true;
+  startError = null;
+  cancelled.length = 0;
   setMeetingTitle.mockClear();
   clearTranscripts.mockClear();
 });
@@ -97,4 +107,27 @@ test('the open home page starts when Rust dispatches calendar-start-requested', 
   // Nothing pending any more: a second dispatch starts nothing.
   await act(async () => { window.dispatchEvent(new CustomEvent('calendar-start-requested')); });
   expect(started).toHaveLength(1);
+});
+
+test('a started reminder recording keeps the armed event', async () => {
+  pending = 'Reunión sintética';
+  await act(async () => { renderer = create(<Home />); });
+  expect(cancelled).toEqual([]);
+});
+
+test('a model that is not ready clears the armed calendar start', async () => {
+  modelReady = false;
+  pending = 'Reunión sintética';
+  await act(async () => { renderer = create(<Home />); });
+  expect(started).toHaveLength(0);
+  expect(cancelled).toEqual(['Reunión sintética']);
+});
+
+test('a start error clears the armed calendar start', async () => {
+  startError = 'device unavailable';
+  Object.defineProperty(globalThis, 'alert', { configurable: true, value: () => {} });
+  pending = 'Reunión sintética';
+  await act(async () => { renderer = create(<Home />); });
+  expect(cancelled).toEqual(['Reunión sintética']);
+  delete (globalThis as { alert?: unknown }).alert;
 });
