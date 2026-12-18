@@ -1621,6 +1621,20 @@ mod per_channel_vad_tests {
     }
 
     #[test]
+    fn echo_after_a_minute_of_silence_is_still_dropped() {
+        let mut harness = Harness::new();
+        let mut talking = silence(60.0);
+        talking.extend(speech(2.4));
+        talking.extend(silence(2.4));
+        harness.feed(&echo(&talking), &talking);
+        harness.pipeline.flush_remaining_audio().unwrap();
+        let chunks = harness.transcribed();
+        assert_eq!(devices(&chunks), [DeviceType::System]);
+        assert!((chunks[0].timestamp - 60.0).abs() < 0.5, "{}", chunks[0].timestamp);
+        assert_eq!(harness.pipeline.log_stats.echo_dropped, 1);
+    }
+
+    #[test]
     fn echo_still_open_at_stop_is_dropped_by_the_flush() {
         let mut harness = Harness::new();
         let mut talking = silence(0.6);

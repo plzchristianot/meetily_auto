@@ -6,13 +6,17 @@ pub const ECHO_CORR_THRESHOLD: f32 = 0.6;
 pub const MAX_ECHO_DELAY_MS: u32 = 300;
 const SILENT_SYSTEM_RMS: f32 = 0.001;
 const CORRELATION_RATE: u32 = 4_000;
+/// Echo is judged per block of this length, so a short interjection counts.
+const BLOCK_MS: usize = 1_000;
+/// Blocks quieter than this fraction of the loudest one (-20 dB) hold no voice.
+const VOICED_RELATIVE_RMS: f32 = 0.1;
 
 /// Samples per millisecond of the history (16 kHz, the VAD rate).
 const HISTORY_SAMPLES_PER_MS: f64 = 16.0;
 /// Twice the 30 s a mic segment is expected to reach, about 3.8 MB.
 const HISTORY_CAPACITY: usize = 60 * 16_000;
 
-/// True when `mic` is, for the most part, a delayed copy of `sys`.
+/// True when every voiced block of `mic` is a copy of `sys` at one common delay.
 ///
 /// Both signals end together. Any samples `sys` has beyond `mic.len()` are
 /// lead-in heard before `mic[0]`, where the source of a delayed echo lives.
@@ -45,21 +49,59 @@ pub fn is_echo(mic: &[f32], sys: &[f32], sample_rate: u32) -> bool {
         energy.push(total);
     }
 
-    let mic_energy = f64::from(dot(&mic, &mic));
-    (0..=max_lag).any(|lag| {
-        let start = max_lag - lag;
-        let norm = (mic_energy * (energy[start + mic.len()] - energy[start])).sqrt();
-        norm > f64::EPSILON
-            && f64::from(dot(&mic, &reference[start..start + mic.len()])) / norm
-                >= f64::from(ECHO_CORR_THRESHOLD)
-    })
+    let block = (sample_rate as usize / factor * BLOCK_MS / 1000).min(mic.len());
+    let voiced = voiced_blocks(&mic, block);
+    !voiced.is_empty()
+        && (0..=max_lag).any(|lag| {
+            voiced.iter().all(|&(at, mic_energy)| {
+                let start = max_lag - lag + at;
+                let norm = (mic_energy * (energy[start + block] - energy[start])).sqrt();
+                norm > f64::EPSILON
+                    && f64::from(dot(&mic[at..at + block], &reference[start..start + block])) / norm
+                        >= f64::from(ECHO_CORR_THRESHOLD)
+            })
+        })
 }
 
-/// Block averaging: a crude low-pass that is enough for correlating speech.
+/// Start and energy of each block of `mic` that holds sound. The last block ends
+/// with the signal, overlapping its neighbour, so no short tail goes unjudged.
+fn voiced_blocks(mic: &[f32], block: usize) -> Vec<(usize, f64)> {
+    if block == 0 {
+        return Vec::new();
+    }
+    let last = mic.len() - block;
+    let blocks: Vec<(usize, f32)> = (0..last)
+        .step_by(block)
+        .chain([last])
+        .map(|at| (at, rms(&mic[at..at + block])))
+        .collect();
+    let loudest = blocks
+        .iter()
+        .fold(0.0f32, |max, &(_, level)| max.max(level));
+    let floor = SILENT_SYSTEM_RMS.max(loudest * VOICED_RELATIVE_RMS);
+    blocks
+        .into_iter()
+        .filter(|&(_, level)| level > floor)
+        .map(|(at, level)| (at, f64::from(level * level) * block as f64))
+        .collect()
+}
+
+/// Low-passes with a triangular window (first null at the new Nyquist frequency)
+/// and decimates. A plain block average lets so much through that detection
+/// depends on where the echo delay falls between output samples.
 fn downsample(samples: &[f32], factor: usize) -> Vec<f32> {
-    samples
-        .chunks_exact(factor)
-        .map(|block| block.iter().sum::<f32>() / factor as f32)
+    let half = 2 * factor as isize;
+    (0..samples.len() / factor)
+        .map(|i| {
+            let center = (i * factor) as isize;
+            let sum: f32 = (1 - half..half)
+                .filter_map(|k| {
+                    let sample = samples.get(usize::try_from(center + k).ok()?)?;
+                    Some(sample * (half - k.abs()) as f32)
+                })
+                .sum();
+            sum / (half * half) as f32
+        })
         .collect()
 }
 
@@ -159,6 +201,63 @@ mod tests {
     #[test]
     fn delayed_copy_is_echo() {
         let sys = noise(32_000, 1, 0.3);
+        assert!(is_echo(&echo_of(&sys, 1_920, 0.3), &sys, RATE));
+    }
+
+    #[test]
+    fn echo_is_found_at_every_delay_phase() {
+        let white = noise(32_000, 1, 0.3);
+        let dull: Vec<f32> = white
+            .windows(3)
+            .map(|w| w.iter().sum::<f32>() / 3.0)
+            .collect();
+        for sys in [white, dull] {
+            for delay in 1_920..=1_923 {
+                let mic: Vec<f32> = (0..sys.len())
+                    .map(|n| n.checked_sub(delay).map_or(0.0, |i| sys[i] * 0.3))
+                    .collect();
+                assert!(
+                    is_echo(&mic, &sys, RATE),
+                    "missed a delay of {delay} samples"
+                );
+            }
+        }
+    }
+
+    /// 20.7 s of echo with the user's own voice mixed in over `own_range`.
+    fn long_echo_with_interjection(own_range: std::ops::Range<usize>) -> (Vec<f32>, Vec<f32>) {
+        let sys = noise(331_200, 1, 0.3);
+        let mut mic = echo_of(&sys, 1_920, 0.3);
+        let own = noise(own_range.len(), 2, 0.25);
+        mic[own_range]
+            .iter_mut()
+            .zip(own)
+            .for_each(|(m, o)| *m += o);
+        (mic, sys)
+    }
+
+    #[test]
+    fn long_pure_echo_is_echo() {
+        let (mic, sys) = long_echo_with_interjection(0..0);
+        assert!(is_echo(&mic, &sys, RATE));
+    }
+
+    #[test]
+    fn interjection_inside_a_long_echo_is_kept() {
+        let (mic, sys) = long_echo_with_interjection(148_800..164_800);
+        assert!(!is_echo(&mic, &sys, RATE));
+    }
+
+    #[test]
+    fn interjection_in_the_trailing_partial_block_is_kept() {
+        let (mic, sys) = long_echo_with_interjection(320_000..331_200);
+        assert!(!is_echo(&mic, &sys, RATE));
+    }
+
+    #[test]
+    fn unvoiced_blocks_do_not_save_an_echo() {
+        let mut sys = noise(64_000, 1, 0.3);
+        sys[32_000..].fill(0.0);
         assert!(is_echo(&echo_of(&sys, 1_920, 0.3), &sys, RATE));
     }
 
