@@ -22,6 +22,8 @@ pub struct TranscriptSegment {
     pub display_time: String,   // Formatted time for display like "[02:15]"
     pub confidence: f32,
     pub sequence_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 /// Meeting metadata structure
@@ -127,6 +129,7 @@ impl RecordingSaver {
             display_time: "[00:00]".to_string(),
             confidence: 1.0,
             sequence_id: 0,
+            speaker: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -474,5 +477,25 @@ impl RecordingSaver {
 impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod speaker_compat_tests {
+    use super::TranscriptSegment;
+
+    #[test]
+    fn transcript_segment_speaker_is_optional_and_round_trips() {
+        let old = serde_json::json!({
+            "id": "seg_1", "text": "synthetic", "audio_start_time": 0.0,
+            "audio_end_time": 1.0, "duration": 1.0, "display_time": "[00:00]",
+            "confidence": 1.0, "sequence_id": 1
+        });
+        let mut segment: TranscriptSegment = serde_json::from_value(old).unwrap();
+        assert_eq!(segment.speaker, None);
+        assert!(serde_json::to_value(&segment).unwrap().get("speaker").is_none());
+
+        segment.speaker = Some("Otros".to_string());
+        assert_eq!(serde_json::to_value(&segment).unwrap()["speaker"], "Otros");
     }
 }
