@@ -52,10 +52,10 @@ The supported application uses Tauri commands and events, not a separate FastAPI
 
 [pipeline.rs](../frontend/src-tauri/src/audio/pipeline.rs) receives asynchronous microphone and system-audio chunks, converts input to mono, resamples when necessary, and buffers samples for mixing.
 
-The mixed audio has two consumers with different requirements:
+Recording and transcription have different requirements:
 
 - **Recording:** mixed audio is sent to [recording_saver.rs](../frontend/src-tauri/src/audio/recording_saver.rs), which uses incremental saving and tracks recording metadata and transcript segments.
-- **Transcription:** [vad.rs](../frontend/src-tauri/src/audio/vad.rs) selects speech segments and resamples them for the transcription workers. Silence filtering must not remove audio from the recording output.
+- **Transcription:** microphone and system audio are segmented before mixing, each by its own [vad.rs](../frontend/src-tauri/src/audio/vad.rs) processor, so every chunk sent to the transcription workers carries its source channel. Both processors receive every window and share one timeline; segments are sent as they close, so their start times are not necessarily in order. Silence filtering must not remove audio from the recording output.
 
 The input-processing target is 48 kHz; VAD-selected transcription segments are sent at 16 kHz. Timing and buffering settings belong to the implementation, so inspect the current code rather than assuming a fixed mixing-window duration. During shutdown, the pipeline drains its channel and flushes remaining speech before completing.
 
