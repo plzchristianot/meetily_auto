@@ -14,6 +14,7 @@ const defaults = { enabled: true, calendar_ids: [] as string[], lead_minutes: 1,
 
 let connected = false;
 let settings = { ...defaults };
+let failSave = false;
 let finishConnect: ((ok: boolean) => void) | undefined;
 let statusListener: ((event: { payload: unknown }) => void) | undefined;
 const calls: Array<[string, any]> = [];
@@ -23,7 +24,10 @@ mock.module('@tauri-apps/api/core', () => ({
     switch (command) {
       case 'calendar_status': return { connected, email: connected ? EMAIL : null };
       case 'calendar_get_settings': return settings;
-      case 'calendar_set_settings': settings = args.settings; return null;
+      case 'calendar_set_settings':
+        // Bounded so a retry loop fails the test instead of hanging it.
+        if (failSave && calls.filter(([c]) => c === command).length < 20) throw 'No se pudo guardar.';
+        settings = args.settings; return null;
       case 'calendar_list_calendars': return calendars;
       case 'calendar_disconnect': connected = false; return null;
       case 'calendar_connect':
@@ -78,6 +82,7 @@ beforeEach(() => {
   calls.length = 0;
   prefs.clear();
   saves = 0;
+  failSave = false;
   finishConnect = undefined;
 });
 afterEach(unmount);
@@ -190,4 +195,27 @@ test('the user name is read from and written to the preferences store', async ()
   await act(async () => { input().props.onBlur(); });
   expect(prefs.get('user_display_name')).toBe('Beto');
   expect(saves).toBe(1);
+});
+
+test('a typed name is saved when the section is left without blurring', async () => {
+  await render();
+  await act(async () => { byLabel('Tu nombre').props.onChange({ target: { value: ' Beto ' } }); });
+  await unmount();
+  expect(prefs.get('user_display_name')).toBe('Beto');
+  expect(saves).toBe(1);
+});
+
+test('leaving the section without typing writes nothing', async () => {
+  prefs.set('user_display_name', 'Ana');
+  await render();
+  await unmount();
+  expect(saves).toBe(0);
+});
+
+test('a failing reset of a stale selection is tried only once', async () => {
+  connected = true;
+  failSave = true;
+  settings = { ...defaults, calendar_ids: ['viejo@example.com'] };
+  await render();
+  expect(sent('calendar_set_settings')).toHaveLength(1);
 });

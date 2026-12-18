@@ -18,6 +18,18 @@ const NAME_KEY = 'user_display_name';
 const CARD = 'bg-white rounded-lg border border-gray-200 p-6 shadow-sm';
 const BUTTON = 'px-4 py-2 text-sm rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
 
+async function writeName(value: string) {
+  try {
+    const store = await Store.load(NAME_STORE);
+    await store.set(NAME_KEY, value);
+    await store.save();
+    return true;
+  } catch {
+    toast.error('No se pudo guardar tu nombre');
+    return false;
+  }
+}
+
 /** A disconnected status may still carry the old email: never show it. */
 const normalize = ({ connected, email }: CalendarStatus): CalendarStatus =>
   ({ connected, email: connected ? email : null });
@@ -32,7 +44,10 @@ export function CalendarSettings() {
   const [listAttempt, setListAttempt] = useState(0);
   const [settings, setSettings] = useState<CalendarPreferences | null>(null);
   const [name, setName] = useState('');
-  const nameEdited = useRef(false);
+  /** The typed name until it is saved. */
+  const unsavedName = useRef<string | null>(null);
+  /** The calendar list a stale selection was already reset for. */
+  const resetFor = useRef<CalendarInfo[] | null>(null);
   const mounted = useRef(true);
   /** Bumped by every status change, so an older answer cannot undo it. */
   const statusVersion = useRef(0);
@@ -58,25 +73,26 @@ export function CalendarSettings() {
     try {
       const store = await Store.load(NAME_STORE);
       const saved = await store.get<string>(NAME_KEY);
-      if (mounted.current && !nameEdited.current) setName(saved ?? '');
+      if (mounted.current && unsavedName.current === null) setName(saved ?? '');
     } catch {
       console.error('Failed to load the display name');
     }
   }, []);
 
   const saveName = async () => {
-    if (!nameEdited.current) return;
-    const value = name.trim();
-    try {
-      const store = await Store.load(NAME_STORE);
-      await store.set(NAME_KEY, value);
-      await store.save();
-      nameEdited.current = false;
+    const typed = unsavedName.current;
+    if (typed === null) return;
+    const value = typed.trim();
+    if (await writeName(value) && unsavedName.current === typed) {
+      unsavedName.current = null;
       setName(value);
-    } catch {
-      toast.error('No se pudo guardar tu nombre');
     }
   };
+
+  // Switching tabs removes the input without a blur: save what was typed.
+  useEffect(() => () => {
+    if (unsavedName.current !== null) writeName(unsavedName.current.trim());
+  }, []);
 
   const followConnect = useCallback(async (attempt: Promise<CalendarStatus>) => {
     setConnecting(true);
@@ -151,7 +167,10 @@ export function CalendarSettings() {
   // while nothing shows as checked: fall back to the primary.
   useEffect(() => {
     const ids = settings?.calendar_ids;
-    if (calendars?.length && ids?.length && !calendars.some(c => ids.includes(c.id))) {
+    // Once per list: a failed save restores the selection and would loop.
+    if (calendars?.length && ids?.length && resetFor.current !== calendars
+      && !calendars.some(c => ids.includes(c.id))) {
+      resetFor.current = calendars;
       update({ calendar_ids: [] });
     }
   }, [calendars, settings, update]);
@@ -242,7 +261,7 @@ export function CalendarSettings() {
           placeholder="Yo"
           className="w-full max-w-sm px-3 py-2 text-sm border border-gray-300 rounded-md"
           onChange={event => {
-            nameEdited.current = true;
+            unsavedName.current = event.target.value;
             setName(event.target.value);
           }}
           onBlur={saveName}
