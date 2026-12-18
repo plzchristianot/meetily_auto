@@ -627,6 +627,11 @@ pub fn run() {
             };
             log::info!("Application setup complete");
 
+            // Meeting reminders, if a Google account is connected
+            tauri::async_runtime::spawn(calendar::scheduler::start_if_connected(
+                _app.handle().clone(),
+            ));
+
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);

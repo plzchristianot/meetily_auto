@@ -372,6 +372,7 @@ fn keychain() -> Arc<dyn TokenStore> {
 async fn access_token_with<F, Fut>(
     store: Arc<dyn TokenStore>,
     now: i64,
+    rejected: Option<&str>,
     refresh: F,
 ) -> Result<String, OAuthError>
 where
@@ -382,7 +383,8 @@ where
     let tokens = with_store(&store, |s| s.load())
         .await?
         .ok_or(OAuthError::NotConnected)?;
-    if tokens.expires_at - now >= REFRESH_MARGIN_SECS {
+    let fresh_enough = tokens.expires_at - now >= REFRESH_MARGIN_SECS;
+    if fresh_enough && rejected != Some(tokens.access_token.as_str()) {
         return Ok(tokens.access_token);
     }
     match refresh(tokens).await {
@@ -403,6 +405,7 @@ where
 async fn access_token_notifying<F, Fut>(
     store: Arc<dyn TokenStore>,
     now: i64,
+    rejected: Option<&str>,
     refresh: F,
     on_revoked: impl FnOnce(),
 ) -> Result<String, OAuthError>
@@ -410,7 +413,7 @@ where
     F: FnOnce(Tokens) -> Fut,
     Fut: Future<Output = Result<Tokens, OAuthError>>,
 {
-    let result = access_token_with(store, now, refresh).await;
+    let result = access_token_with(store, now, rejected, refresh).await;
     if result == Err(OAuthError::Revoked) {
         on_revoked();
     }
@@ -420,7 +423,23 @@ where
 /// A usable access token, refreshed when less than 60 s remain. Tells the UI
 /// when the refresh reports that the sign-in was revoked.
 pub async fn access_token<R: Runtime>(app: &AppHandle<R>) -> Result<String, OAuthError> {
-    access_token_notifying(keychain(), now(), refresh, || {
+    app_access_token(app, None).await
+}
+
+/// For when the API refused `rejected` although it still looked valid: refreshes,
+/// unless someone else has already replaced it.
+pub async fn refresh_access_token<R: Runtime>(
+    app: &AppHandle<R>,
+    rejected: &str,
+) -> Result<String, OAuthError> {
+    app_access_token(app, Some(rejected)).await
+}
+
+async fn app_access_token<R: Runtime>(
+    app: &AppHandle<R>,
+    rejected: Option<&str>,
+) -> Result<String, OAuthError> {
+    access_token_notifying(keychain(), now(), rejected, refresh, || {
         let status = CalendarStatus {
             connected: false,
             email: None,
@@ -670,7 +689,7 @@ mod tests {
     async fn revocation_is_reported_even_if_clearing_fails() {
         let store = ClearFails(MemoryStore::default());
         store.save(&stored(0).load().unwrap().unwrap()).unwrap();
-        let result = access_token_with(Arc::new(store), 1_000, |_| async {
+        let result = access_token_with(Arc::new(store), 1_000, None, |_| async {
             Err(OAuthError::Revoked)
         })
         .await;
@@ -684,6 +703,7 @@ mod tests {
             let result = access_token_notifying(
                 stored(0),
                 1_000,
+                None,
                 |_| async move { Err(error) },
                 || notified += 1,
             )
@@ -708,7 +728,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_token_is_reused_while_fresh() {
-        let token = access_token_with(stored(1_060), 1_000, |_| async {
+        let token = access_token_with(stored(1_060), 1_000, None, |_| async {
             panic!("must not refresh")
         })
         .await;
@@ -716,9 +736,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_token_is_refreshed_even_if_fresh() {
+        let refresh = |old: Tokens| async move {
+            Ok(Tokens {
+                access_token: "new".into(),
+                ..old
+            })
+        };
+        let token = access_token_with(stored(9_000), 1_000, Some("old"), refresh).await;
+        assert_eq!(token, Ok("new".into()));
+        // Already replaced by someone else: nothing to do.
+        let token = access_token_with(stored(9_000), 1_000, Some("older"), refresh).await;
+        assert_eq!(token, Ok("old".into()));
+    }
+
+    #[tokio::test]
     async fn access_token_refreshes_within_60s_of_expiry() {
         let store = stored(1_059);
-        let token = access_token_with(store.clone(), 1_000, |old| async move {
+        let token = access_token_with(store.clone(), 1_000, None, |old| async move {
             Ok(Tokens {
                 access_token: "new".into(),
                 expires_at: 4_600,
@@ -733,8 +768,10 @@ mod tests {
     #[tokio::test]
     async fn revoked_refresh_token_signs_out() {
         let store = stored(0);
-        let result =
-            access_token_with(store.clone(), 1_000, |_| async { Err(OAuthError::Revoked) }).await;
+        let result = access_token_with(store.clone(), 1_000, None, |_| async {
+            Err(OAuthError::Revoked)
+        })
+        .await;
         assert_eq!(result, Err(OAuthError::Revoked));
         assert_eq!(store.load().unwrap(), None);
     }
@@ -742,15 +779,17 @@ mod tests {
     #[tokio::test]
     async fn network_failure_keeps_tokens() {
         let store = stored(0);
-        let result =
-            access_token_with(store.clone(), 1_000, |_| async { Err(OAuthError::Network) }).await;
+        let result = access_token_with(store.clone(), 1_000, None, |_| async {
+            Err(OAuthError::Network)
+        })
+        .await;
         assert_eq!(result, Err(OAuthError::Network));
         assert!(store.load().unwrap().is_some());
     }
 
     #[tokio::test]
     async fn access_token_without_sign_in_fails() {
-        let result = access_token_with(Arc::new(MemoryStore::default()), 0, |_| async {
+        let result = access_token_with(Arc::new(MemoryStore::default()), 0, None, |_| async {
             panic!("must not refresh")
         })
         .await;

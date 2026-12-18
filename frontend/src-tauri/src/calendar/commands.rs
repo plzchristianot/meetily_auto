@@ -3,7 +3,7 @@
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
 
-use super::oauth;
+use super::{oauth, scheduler};
 
 #[derive(Clone, Serialize)]
 pub struct CalendarStatus {
@@ -17,6 +17,8 @@ pub async fn calendar_connect<R: Runtime>(app: AppHandle<R>) -> Result<CalendarS
     match oauth::connect(&app).await {
         Ok(email) => {
             log::info!("Google Calendar connected");
+            scheduler::account_connected();
+            scheduler::spawn_scheduler(app.clone());
             Ok(CalendarStatus {
                 connected: true,
                 email,
@@ -31,6 +33,7 @@ pub async fn calendar_connect<R: Runtime>(app: AppHandle<R>) -> Result<CalendarS
 
 #[tauri::command]
 pub async fn calendar_disconnect() -> Result<(), String> {
+    scheduler::account_disconnected();
     oauth::disconnect().await.map_err(|e| e.to_string())?;
     log::info!("Google Calendar disconnected");
     Ok(())
@@ -40,7 +43,8 @@ pub async fn calendar_disconnect() -> Result<(), String> {
 pub async fn calendar_status() -> CalendarStatus {
     let tokens = oauth::stored_tokens().await;
     CalendarStatus {
-        connected: tokens.is_some(),
+        // Stored tokens that Google no longer accepts are not a connection.
+        connected: tokens.is_some() && !scheduler::access_rejected(),
         email: tokens.and_then(|t| t.email),
     }
 }

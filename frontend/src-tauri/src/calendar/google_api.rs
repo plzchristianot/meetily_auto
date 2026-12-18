@@ -13,6 +13,15 @@ use super::model::{Attendee, CalendarEvent, CalendarInfo};
 
 const API_BASE: &str = "https://www.googleapis.com/calendar/v3";
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Status entries in the calendar, not meetings.
+const NOT_MEETINGS: [&str; 3] = ["outOfOffice", "focusTime", "workingLocation"];
+const RATE_LIMIT_REASONS: [&str; 5] = [
+    "rateLimitExceeded",
+    "userRateLimitExceeded",
+    "quotaExceeded",
+    "dailyLimitExceeded",
+    "RATE_LIMIT_EXCEEDED",
+];
 
 static TEXT_LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -64,7 +73,7 @@ pub fn extract_meeting_url(event: &Value) -> Option<String> {
     })
 }
 
-/// Skips all-day, cancelled and self-declined events.
+/// Skips all-day, cancelled, self-declined and non-meeting events.
 pub fn parse_events(json: &Value, calendar_id: &str) -> Vec<CalendarEvent> {
     items(json)
         .filter_map(|event| parse_event(event, calendar_id))
@@ -76,7 +85,8 @@ fn items(json: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn parse_event(event: &Value, calendar_id: &str) -> Option<CalendarEvent> {
-    if event["status"] == "cancelled" {
+    let kind = event["eventType"].as_str().unwrap_or_default();
+    if event["status"] == "cancelled" || NOT_MEETINGS.contains(&kind) {
         return None;
     }
     let attendees = event["attendees"].as_array().map_or(&[][..], Vec::as_slice);
@@ -143,6 +153,19 @@ fn check_status(status: StatusCode) -> Result<(), CalendarError> {
     }
 }
 
+/// Google answers 403 both for missing permission and for rate limiting; the
+/// body tells them apart. Rate limiting becomes `Api(429)`.
+fn forbidden_error(body: &Value) -> CalendarError {
+    let error = &body["error"];
+    let limited = error["status"] == "RESOURCE_EXHAUSTED"
+        || ["errors", "details"]
+            .iter()
+            .flat_map(|list| error[*list].as_array().into_iter().flatten())
+            .filter_map(|e| e["reason"].as_str())
+            .any(|reason| RATE_LIMIT_REASONS.contains(&reason));
+    CalendarError::Api(if limited { 429 } else { 403 })
+}
+
 /// `path` segments are percent-encoded: calendar ids can contain `#` and `/`.
 fn api_url(path: &[&str]) -> Url {
     let mut url = Url::parse(API_BASE).expect("constant URL is valid");
@@ -196,6 +219,11 @@ async fn get_json(http: reqwest::Client, url: Url, token: &str) -> Result<Value,
         .send()
         .await
         .map_err(|_| CalendarError::Network)?;
+    if response.status() == StatusCode::FORBIDDEN {
+        // An unreadable body says nothing about permissions.
+        let body = response.json().await.map_err(|_| CalendarError::Network)?;
+        return Err(forbidden_error(&body));
+    }
     check_status(response.status())?;
     response.json().await.map_err(|e| {
         if e.is_decode() {
@@ -364,6 +392,51 @@ mod tests {
             Err(CalendarError::Api(403))
         );
         assert_eq!(check_status(StatusCode::OK), Ok(()));
+    }
+
+    #[test]
+    fn status_entries_are_not_meetings() {
+        let event = |id: &str, kind: &str| {
+            json!({
+                "id": id,
+                "eventType": kind,
+                "start": {"dateTime": "2030-01-15T15:00:00Z"},
+                "end": {"dateTime": "2030-01-15T16:00:00Z"},
+            })
+        };
+        let list = json!({"items": [
+            event("a", "outOfOffice"),
+            event("b", "focusTime"),
+            event("c", "workingLocation"),
+            event("d", "default"),
+        ]});
+        let ids: Vec<_> = parse_events(&list, "c").into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, ["d"]);
+    }
+
+    #[test]
+    fn a_403_for_rate_limiting_is_not_a_permission_error() {
+        for (body, expected) in [
+            (
+                json!({"error": {"errors": [{"reason": "userRateLimitExceeded"}]}}),
+                429,
+            ),
+            (json!({"error": {"status": "RESOURCE_EXHAUSTED"}}), 429),
+            (
+                json!({"error": {"errors": [{"reason": "insufficientPermissions"}]}}),
+                403,
+            ),
+            (
+                json!({"error": {"details": [{"reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}),
+                403,
+            ),
+        ] {
+            assert_eq!(
+                forbidden_error(&body),
+                CalendarError::Api(expected),
+                "{body}"
+            );
+        }
     }
 
     #[test]

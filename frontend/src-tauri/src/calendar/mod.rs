@@ -4,4 +4,6 @@ pub mod commands;
 pub mod google_api;
 pub mod model;
 pub mod oauth;
+pub mod scheduler;
+pub mod settings;
 pub mod token_store;
